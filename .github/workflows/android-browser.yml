@@ -1,18 +1,17 @@
 
 name: Winzy Android Browser Emulator
 
-run-name: "Winzy Android - ${{ inputs.session_minutes }} minutes"
-
 on:
   workflow_dispatch:
     inputs:
       session_minutes:
-        description: "Browser session duration (1-330 minutes)"
+        description: "How long the Android emulator should remain online (1-330 minutes)"
         required: true
         default: "180"
         type: string
+
       app_package:
-        description: "Android package name (leave empty for auto-detection)"
+        description: "Android package name (leave empty for automatic detection)"
         required: false
         default: ""
         type: string
@@ -33,84 +32,94 @@ jobs:
     env:
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
       ANDROID_HOME: /usr/local/lib/android/sdk
+
       AVD_NAME: Winzy_API_30
       EMULATOR_SERIAL: emulator-5554
       SERVE_EMU_PORT: "3300"
+
       BUNDLETOOL_VERSION: "1.18.3"
 
     steps:
 
       # --------------------------------------------------
-      # 1. Checkout
+      # 1. Checkout repository
       # --------------------------------------------------
 
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          persist-credentials: false
 
       # --------------------------------------------------
-      # 2. Validate configuration
+      # 2. Validate inputs and security token
       # --------------------------------------------------
 
-      - name: Validate inputs and secret
+      - name: Validate configuration
         shell: bash
         env:
-          SERVE_EMU_TOKEN: ${{ secrets.SERVE_EMU_TOKEN }}
           SESSION_MINUTES: ${{ inputs.session_minutes }}
-          PACKAGE_INPUT: ${{ inputs.app_package }}
+          APP_PACKAGE_INPUT: ${{ inputs.app_package }}
+          SERVE_EMU_TOKEN: ${{ secrets.SERVE_EMU_TOKEN }}
         run: |
           set -euo pipefail
 
           if [[ -z "${SERVE_EMU_TOKEN:-}" ]]; then
-            echo "::error::Missing SERVE_EMU_TOKEN repository secret."
+            echo "::error::Missing SERVE_EMU_TOKEN GitHub secret."
             exit 1
           fi
 
           if (( ${#SERVE_EMU_TOKEN} < 24 )); then
-            echo "::error::Token must contain at least 24 characters."
+            echo "::error::SERVE_EMU_TOKEN must contain at least 24 characters."
             exit 1
           fi
 
           if [[ ! "$SERVE_EMU_TOKEN" =~ ^[A-Za-z0-9._~-]+$ ]]; then
-            echo "::error::Token contains unsupported characters."
+            echo "::error::SERVE_EMU_TOKEN contains unsupported characters."
             exit 1
           fi
 
-          if [[ ! "$SESSION_MINUTES" =~ ^[0-9]+$ ]] ||
-             (( SESSION_MINUTES < 1 || SESSION_MINUTES > 330 )); then
-            echo "::error::Session duration must be between 1 and 330."
+          if [[ ! "$SESSION_MINUTES" =~ ^[0-9]+$ ]]; then
+            echo "::error::Session duration must be numeric."
             exit 1
           fi
 
-          if [[ -n "${PACKAGE_INPUT:-}" ]] &&
-             [[ ! "$PACKAGE_INPUT" =~ ^[A-Za-z0-9_]+([.][A-Za-z0-9_]+)+$ ]]; then
-            echo "::error::Invalid Android package name."
+          if (( SESSION_MINUTES < 1 || SESSION_MINUTES > 330 )); then
+            echo "::error::Session duration must be between 1 and 330 minutes."
             exit 1
           fi
 
-          echo "::add-mask::$SERVE_EMU_TOKEN"
+          if [[ -n "$APP_PACKAGE_INPUT" ]]; then
+            if [[ ! "$APP_PACKAGE_INPUT" =~ ^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$ ]]; then
+              echo "::error::Invalid Android package name."
+              exit 1
+            fi
+          fi
+
+          echo "SESSION_SECONDS=$((SESSION_MINUTES * 60))" >> "$GITHUB_ENV"
+          echo "APP_PACKAGE_INPUT=$APP_PACKAGE_INPUT" >> "$GITHUB_ENV"
+
           echo "Configuration validated."
+          echo "Session duration: ${SESSION_MINUTES} minutes."
 
       # --------------------------------------------------
-      # 3. KVM
+      # 3. Check KVM
       # --------------------------------------------------
 
-      - name: Enable KVM
+      - name: Check KVM acceleration
         shell: bash
         run: |
           set -euo pipefail
 
-          if [[ -c /dev/kvm ]]; then
-            sudo chmod 666 /dev/kvm || true
-            echo "KVM is available."
-            ls -l /dev/kvm
-          else
-            echo "::warning::KVM is not available. Emulator may be slower."
+          if [[ ! -e /dev/kvm ]]; then
+            echo "::error::KVM device is unavailable on this runner."
+            exit 1
           fi
 
+          sudo chmod 666 /dev/kvm || true
+
+          echo "KVM device:"
+          ls -l /dev/kvm
+
       # --------------------------------------------------
-      # 4. Java
+      # 4. Install Java
       # --------------------------------------------------
 
       - name: Set up Java 17
@@ -120,7 +129,7 @@ jobs:
           java-version: "17"
 
       # --------------------------------------------------
-      # 5. Android SDK
+      # 5. Install Android SDK tools
       # --------------------------------------------------
 
       - name: Set up Android SDK
@@ -128,21 +137,29 @@ jobs:
         with:
           packages: platform-tools
           accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
 
       # --------------------------------------------------
-      # 6. Linux dependencies + Android emulator
+      # 6. Install Linux dependencies
       # --------------------------------------------------
 
-      - name: Install Linux dependencies and Android emulator
+      - name: Install emulator system dependencies
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "Installing required Linux libraries..."
-
           sudo apt-get update
 
           sudo apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            wget \
+            unzip \
+            zip \
+            jq \
+            python3 \
+            procps \
+            psmisc \
             libpulse0 \
             libnss3 \
             libx11-6 \
@@ -154,13 +171,23 @@ jobs:
             libxtst6 \
             libasound2t64 \
             libfontconfig1 \
-            libglib2.0-0t64
+            libglib2.0-0t64 \
+            libdbus-1-3 \
+            libxkbcommon0 \
+            libxkbcommon-x11-0
 
           sudo ldconfig
 
-          echo "Installing Android SDK packages..."
+          echo "Linux dependencies installed."
 
-          yes | sdkmanager --licenses >/dev/null || true
+      # --------------------------------------------------
+      # 7. Install Android emulator and system image
+      # --------------------------------------------------
+
+      - name: Install Android emulator packages
+        shell: bash
+        run: |
+          set -euo pipefail
 
           sdkmanager --install \
             "platform-tools" \
@@ -168,45 +195,60 @@ jobs:
             "platforms;android-30" \
             "system-images;android-30;google_apis;x86_64"
 
-          echo "$ANDROID_SDK_ROOT/emulator" >> "$GITHUB_PATH"
-          echo "$ANDROID_SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "Android SDK packages installed."
 
-          export PATH="$ANDROID_SDK_ROOT/emulator:$ANDROID_SDK_ROOT/platform-tools:$PATH"
+          echo "Installed emulator version:"
+          "$ANDROID_SDK_ROOT/emulator/emulator" -version
 
-          echo "Installed SDK packages:"
-          sdkmanager --list_installed
-
-          echo "Checking QEMU binary..."
-
-          QEMU="$ANDROID_SDK_ROOT/emulator/qemu/linux-x86_64/qemu-system-x86_64"
-
-          if [[ ! -f "$QEMU" ]]; then
-            echo "::error::QEMU binary not found."
-            exit 1
-          fi
-
-          ldd "$QEMU" | tee "$RUNNER_TEMP/qemu-dependencies.txt"
-
-          if grep -q "not found" "$RUNNER_TEMP/qemu-dependencies.txt"; then
-            echo "::error::QEMU has missing shared libraries."
-            exit 1
-          fi
-
-          echo "All QEMU shared libraries are available."
-
-          echo "Java:"
-          java -version
-
-          echo "ADB:"
+          echo "Installed platform tools:"
           adb version
 
-          echo "Emulator:"
-          emulator -version
-
-          echo "Android SDK installation successful."
+          echo "$ANDROID_SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "$ANDROID_SDK_ROOT/emulator" >> "$GITHUB_PATH"
 
       # --------------------------------------------------
-      # 7. Create AVD
+      # 8. Validate emulator installation
+      #
+      # IMPORTANT:
+      # Do not use ldd directly on the QEMU executable.
+      # Android Emulator has bundled shared libraries
+      # which its launcher configures at runtime.
+      # --------------------------------------------------
+
+      - name: Validate Android Emulator installation
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          EMULATOR="$ANDROID_SDK_ROOT/emulator/emulator"
+          QEMU="$ANDROID_SDK_ROOT/emulator/qemu/linux-x86_64/qemu-system-x86_64"
+
+          echo "Checking emulator launcher..."
+
+          if [[ ! -x "$EMULATOR" ]]; then
+            echo "::error::Android emulator executable is missing."
+            exit 1
+          fi
+
+          echo "Checking QEMU executable..."
+
+          if [[ ! -x "$QEMU" ]]; then
+            echo "::error::QEMU executable is missing."
+            exit 1
+          fi
+
+          echo "Checking emulator version..."
+
+          "$EMULATOR" -version
+
+          echo "Checking available acceleration..."
+
+          "$EMULATOR" -accel-check || true
+
+          echo "Emulator installation validation passed."
+
+      # --------------------------------------------------
+      # 9. Create Android Virtual Device
       # --------------------------------------------------
 
       - name: Create Android Virtual Device
@@ -214,27 +256,41 @@ jobs:
         run: |
           set -euo pipefail
 
-          printf 'no\n' | avdmanager create avd \
+          echo "Creating AVD: $AVD_NAME"
+
+          echo no | avdmanager create avd \
             --force \
             --name "$AVD_NAME" \
             --package "system-images;android-30;google_apis;x86_64" \
             --device "pixel_2"
 
-          echo "AVD created:"
-          avdmanager list avd
+          AVD_PATH="$HOME/.android/avd/${AVD_NAME}.avd"
+
+          if [[ ! -d "$AVD_PATH" ]]; then
+            echo "::error::AVD directory was not created."
+            exit 1
+          fi
+
+          echo "AVD created successfully."
 
       # --------------------------------------------------
-      # 8. Start emulator
+      # 10. Start emulator
       # --------------------------------------------------
 
-      - name: Start Android emulator
+      - name: Start Android Emulator
         shell: bash
+        env:
+          LOG_DIR: ${{ runner.temp }}/android-logs
         run: |
           set -euo pipefail
 
-          mkdir -p "$RUNNER_TEMP/android-logs"
+          mkdir -p "$LOG_DIR"
 
-          nohup "$ANDROID_SDK_ROOT/emulator/emulator" \
+          EMULATOR="$ANDROID_SDK_ROOT/emulator/emulator"
+
+          echo "Starting Android emulator..."
+
+          nohup "$EMULATOR" \
             -avd "$AVD_NAME" \
             -port 5554 \
             -no-window \
@@ -247,155 +303,170 @@ jobs:
             -cores 2 \
             -camera-back none \
             -camera-front none \
-            -no-metrics \
-            > "$RUNNER_TEMP/android-logs/emulator.log" 2>&1 &
+            -netdelay none \
+            -netspeed full \
+            > "$LOG_DIR/emulator.log" 2>&1 &
 
-          echo $! > "$RUNNER_TEMP/emulator.pid"
+          echo "$!" > "$RUNNER_TEMP/emulator.pid"
 
           adb start-server
 
-          if ! timeout 120s adb -s "$EMULATOR_SERIAL" wait-for-device; then
-            echo "::error::Emulator did not connect to ADB."
-            tail -n 150 "$RUNNER_TEMP/android-logs/emulator.log" || true
-            exit 1
-          fi
+          echo "Waiting for emulator device..."
 
-          echo "Waiting for Android boot..."
+          timeout 360s adb -s "$EMULATOR_SERIAL" wait-for-device
 
-          BOOT_OK=0
+          echo "Waiting for Android boot completion..."
 
-          for i in $(seq 1 180); do
-            BOOT_STATE="$(
-              adb -s "$EMULATOR_SERIAL" shell getprop sys.boot_completed \
-                2>/dev/null | tr -d '\r' || true
-            )"
+          BOOT_COMPLETED=0
 
-            if [[ "$BOOT_STATE" == "1" ]]; then
-              BOOT_OK=1
-              break
+          for i in $(seq 1 120); do
+            STATE="$(adb -s "$EMULATOR_SERIAL" get-state 2>/dev/null || true)"
+
+            if [[ "$STATE" == "device" ]]; then
+              BOOT_STATUS="$(
+                adb -s "$EMULATOR_SERIAL" shell getprop sys.boot_completed \
+                2>/dev/null | tr -d '\r'
+              )"
+
+              if [[ "$BOOT_STATUS" == "1" ]]; then
+                BOOT_COMPLETED=1
+                break
+              fi
             fi
 
-            sleep 2
+            echo "Android boot progress: $i/120"
+            sleep 3
           done
 
-          if [[ "$BOOT_OK" != "1" ]]; then
-            echo "::error::Android boot timed out."
-            tail -n 200 "$RUNNER_TEMP/android-logs/emulator.log" || true
+          if [[ "$BOOT_COMPLETED" -ne 1 ]]; then
+            echo "::error::Android failed to finish booting."
+
+            tail -n 150 "$LOG_DIR/emulator.log" || true
+
             exit 1
           fi
-
-          sleep 5
-
-          adb -s "$EMULATOR_SERIAL" shell input keyevent 82 || true
-
-          adb -s "$EMULATOR_SERIAL" shell settings put global window_animation_scale 0
-          adb -s "$EMULATOR_SERIAL" shell settings put global transition_animation_scale 0
-          adb -s "$EMULATOR_SERIAL" shell settings put global animator_duration_scale 0
 
           echo "Android boot completed."
 
-          adb devices -l
+          adb -s "$EMULATOR_SERIAL" shell settings put global window_animation_scale 0 || true
+          adb -s "$EMULATOR_SERIAL" shell settings put global transition_animation_scale 0 || true
+          adb -s "$EMULATOR_SERIAL" shell settings put global animator_duration_scale 0 || true
 
-          echo "Android version:"
-          adb -s "$EMULATOR_SERIAL" shell getprop ro.build.version.release
-
-          echo "Android SDK:"
-          adb -s "$EMULATOR_SERIAL" shell getprop ro.build.version.sdk
-
-          echo "Supported ABIs:"
-          adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abilist
+          echo "Emulator is ready."
 
       # --------------------------------------------------
-      # 9. Inspect emulator ABI
+      # 11. Inspect Android system and ABI
       # --------------------------------------------------
 
-      - name: Inspect Android ABI compatibility
+      - name: Inspect Android emulator
         shell: bash
+        env:
+          LOG_DIR: ${{ runner.temp }}/android-logs
         run: |
           set -euo pipefail
+
+          mkdir -p "$LOG_DIR"
 
           ABI_LIST="$(
-            adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abilist |
-              tr -d '\r'
+            adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abilist \
+            | tr -d '\r'
           )"
 
-          ABI32_LIST="$(
-            adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abilist32 |
-              tr -d '\r'
+          ABI32="$(
+            adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abilist32 \
+            | tr -d '\r'
           )"
 
-          echo "All ABIs: $ABI_LIST"
-          echo "32-bit ABIs: $ABI32_LIST"
+          ANDROID_VERSION="$(
+            adb -s "$EMULATOR_SERIAL" shell getprop ro.build.version.release \
+            | tr -d '\r'
+          )"
 
-          if [[ "$ABI_LIST" != *"armeabi-v7a"* &&
-                "$ABI_LIST" != *"armeabi"* &&
-                "$ABI32_LIST" != *"armeabi-v7a"* &&
-                "$ABI32_LIST" != *"armeabi"* ]]; then
+          SDK_VERSION="$(
+            adb -s "$EMULATOR_SERIAL" shell getprop ro.build.version.sdk \
+            | tr -d '\r'
+          )"
 
-            echo "::warning::The emulator does not advertise an ARM32 ABI."
-            echo "::warning::The APK installation will determine whether its native libraries are compatible."
+          echo "Android version: $ANDROID_VERSION"
+          echo "Android SDK: $SDK_VERSION"
+          echo "Supported ABIs: $ABI_LIST"
+          echo "32-bit ABIs: $ABI32"
+
+          {
+            echo "Android version: $ANDROID_VERSION"
+            echo "Android SDK: $SDK_VERSION"
+            echo "Supported ABIs: $ABI_LIST"
+            echo "32-bit ABIs: $ABI32"
+          } | tee "$LOG_DIR/device-info.txt"
+
+          if [[ "$ABI_LIST" != *armeabi-v7a* && "$ABI_LIST" != *armeabi* ]]; then
+            echo "::warning::The emulator does not advertise an ARM32 ABI. ARM compatibility is not guaranteed."
           else
-            echo "ARM32 ABI is advertised."
+            echo "ARM32 compatibility ABI is advertised."
           fi
 
+          adb devices -l
+
       # --------------------------------------------------
-      # 10. Locate APK Set
+      # 12. Verify APKS archive
       # --------------------------------------------------
 
-      - name: Locate Winzy APK Set
-        id: apks
+      - name: Verify Winzy APK set
         shell: bash
         run: |
           set -euo pipefail
 
-          APK_SET="$GITHUB_WORKSPACE/Winzy_1.2.2.apks"
+          APP_ARCHIVE="$GITHUB_WORKSPACE/Winzy_1.2.2.apks"
 
-          if [[ ! -f "$APK_SET" ]]; then
+          if [[ ! -f "$APP_ARCHIVE" ]]; then
             echo "::error::Winzy_1.2.2.apks was not found in repository root."
 
             echo "Repository files:"
-            find "$GITHUB_WORKSPACE" -maxdepth 3 -type f |
-              sort | head -200
+            find "$GITHUB_WORKSPACE" -maxdepth 3 -type f | head -n 100
 
             exit 1
           fi
 
-          echo "APK Set found:"
-          ls -lh "$APK_SET"
+          echo "APK set found:"
+          ls -lh "$APP_ARCHIVE"
 
-          echo "Checking archive integrity..."
-          unzip -tq "$APK_SET"
+          echo "Checking ZIP integrity..."
 
-          echo "apk_path=$APK_SET" >> "$GITHUB_OUTPUT"
+          unzip -tq "$APP_ARCHIVE"
+
+          echo "APK set archive is valid."
 
       # --------------------------------------------------
-      # 11. Download bundletool
+      # 13. Download Bundletool
       # --------------------------------------------------
 
-      - name: Download bundletool
+      - name: Download Bundletool
         shell: bash
         run: |
           set -euo pipefail
 
-          BUNDLETOOL="$RUNNER_TEMP/bundletool.jar"
+          BUNDLETOOL_JAR="$RUNNER_TEMP/bundletool-all-${BUNDLETOOL_VERSION}.jar"
 
-          curl --fail --location \
+          curl \
+            --fail \
+            --location \
             --retry 4 \
             --retry-all-errors \
+            --retry-delay 3 \
             "https://github.com/google/bundletool/releases/download/${BUNDLETOOL_VERSION}/bundletool-all-${BUNDLETOOL_VERSION}.jar" \
-            --output "$BUNDLETOOL"
+            --output "$BUNDLETOOL_JAR"
 
-          if [[ ! -s "$BUNDLETOOL" ]]; then
-            echo "::error::bundletool download failed."
+          if [[ ! -s "$BUNDLETOOL_JAR" ]]; then
+            echo "::error::Bundletool download failed."
             exit 1
           fi
 
-          java -jar "$BUNDLETOOL" version
+          echo "BUNDLETOOL_JAR=$BUNDLETOOL_JAR" >> "$GITHUB_ENV"
 
-          echo "BUNDLETOOL=$BUNDLETOOL" >> "$GITHUB_ENV"
+          java -jar "$BUNDLETOOL_JAR" version || true
 
       # --------------------------------------------------
-      # 12. Generate device specification
+      # 14. Generate device specification
       # --------------------------------------------------
 
       - name: Generate Android device specification
@@ -403,102 +474,108 @@ jobs:
         run: |
           set -euo pipefail
 
-          java -jar "$BUNDLETOOL" get-device-spec \
-            --output="$RUNNER_TEMP/device-spec.json"
+          DEVICE_SPEC="$RUNNER_TEMP/device-spec.json"
+
+          java -jar "$BUNDLETOOL_JAR" get-device-spec \
+            --output="$DEVICE_SPEC"
+
+          if [[ ! -s "$DEVICE_SPEC" ]]; then
+            echo "::error::Device specification was not generated."
+            exit 1
+          fi
 
           echo "Device specification:"
-          cat "$RUNNER_TEMP/device-spec.json"
+          cat "$DEVICE_SPEC"
 
       # --------------------------------------------------
-      # 13. Install APK Set
+      # 15. Install Winzy APKS
       # --------------------------------------------------
 
-      - name: Install Winzy APK Set
-        id: install
+      - name: Install Winzy APK set
         shell: bash
         env:
-          APK_PATH: ${{ steps.apks.outputs.apk_path }}
-          PACKAGE_INPUT: ${{ inputs.app_package }}
+          LOG_DIR: ${{ runner.temp }}/android-logs
         run: |
           set -euo pipefail
 
-          adb -s "$EMULATOR_SERIAL" shell pm list packages -3 |
-            tr -d '\r' |
-            sort > "$RUNNER_TEMP/packages-before.txt"
+          mkdir -p "$LOG_DIR"
 
-          echo "Installing APK Set with bundletool..."
+          APP_ARCHIVE="$GITHUB_WORKSPACE/Winzy_1.2.2.apks"
 
-          java -jar "$BUNDLETOOL" install-apks \
-            --apks="$APK_PATH" \
+          BEFORE="$RUNNER_TEMP/packages-before.txt"
+          AFTER="$RUNNER_TEMP/packages-after.txt"
+
+          adb -s "$EMULATOR_SERIAL" shell pm list packages -3 \
+            | tr -d '\r' \
+            | sed 's/^package://' \
+            | sort -u > "$BEFORE"
+
+          echo "Installing APK set with Bundletool..."
+
+          java -jar "$BUNDLETOOL_JAR" install-apks \
+            --apks="$APP_ARCHIVE" \
             --device-id="$EMULATOR_SERIAL"
 
-          sleep 4
+          echo "Installation command completed."
 
-          adb -s "$EMULATOR_SERIAL" shell pm list packages -3 |
-            tr -d '\r' |
-            sort > "$RUNNER_TEMP/packages-after.txt"
+          adb -s "$EMULATOR_SERIAL" shell pm list packages -3 \
+            | tr -d '\r' \
+            | sed 's/^package://' \
+            | sort -u > "$AFTER"
 
-          comm -13 \
-            "$RUNNER_TEMP/packages-before.txt" \
-            "$RUNNER_TEMP/packages-after.txt" \
-            > "$RUNNER_TEMP/new-packages.txt"
+          comm -13 "$BEFORE" "$AFTER" > "$LOG_DIR/new-packages.txt"
 
-          echo "New packages:"
-          cat "$RUNNER_TEMP/new-packages.txt" || true
+          echo "Newly installed packages:"
+          cat "$LOG_DIR/new-packages.txt" || true
 
-          PACKAGE="${PACKAGE_INPUT:-}"
-
-          if [[ -z "$PACKAGE" ]]; then
-            mapfile -t NEW_PACKAGES < <(
-              sed -n 's/^package://p' "$RUNNER_TEMP/new-packages.txt" |
-                sort -u
-            )
+          if [[ -n "$APP_PACKAGE_INPUT" ]]; then
+            APP_PACKAGE="$APP_PACKAGE_INPUT"
+          else
+            mapfile -t NEW_PACKAGES < "$LOG_DIR/new-packages.txt"
 
             if (( ${#NEW_PACKAGES[@]} != 1 )); then
-              echo "::error::Automatic package detection was not unique."
-              echo "::error::Enter the exact package name in app_package."
+              echo "::error::Could not automatically identify one new application package."
+
+              echo "Set app_package in the workflow dispatch inputs."
+
               exit 1
             fi
 
-            PACKAGE="${NEW_PACKAGES[0]}"
+            APP_PACKAGE="${NEW_PACKAGES[0]}"
           fi
 
-          if [[ ! "$PACKAGE" =~ ^[A-Za-z0-9_]+([.][A-Za-z0-9_]+)+$ ]]; then
-            echo "::error::Invalid package name."
-            exit 1
-          fi
+          echo "Selected package: $APP_PACKAGE"
 
           PACKAGE_PATH="$(
-            adb -s "$EMULATOR_SERIAL" shell pm path "$PACKAGE" |
-              tr -d '\r' || true
+            adb -s "$EMULATOR_SERIAL" shell pm path "$APP_PACKAGE" \
+            2>/dev/null | tr -d '\r' || true
           )"
 
-          if [[ "$PACKAGE_PATH" != package:* ]]; then
-            echo "::error::Package $PACKAGE is not installed."
+          if [[ -z "$PACKAGE_PATH" ]]; then
+            echo "::error::Selected package is not installed: $APP_PACKAGE"
             exit 1
           fi
 
-          echo "Installed package: $PACKAGE"
+          echo "$PACKAGE_PATH" | tee "$LOG_DIR/application-path.txt"
 
-          echo "APP_PACKAGE=$PACKAGE" >> "$GITHUB_ENV"
-          echo "package=$PACKAGE" >> "$GITHUB_OUTPUT"
+          echo "APP_PACKAGE=$APP_PACKAGE" >> "$GITHUB_ENV"
+
+          echo "Winzy package installation verified."
 
       # --------------------------------------------------
-      # 14. Launch application
+      # 16. Launch Winzy
       # --------------------------------------------------
 
       - name: Launch Winzy
         shell: bash
+        env:
+          LOG_DIR: ${{ runner.temp }}/android-logs
         run: |
           set -euo pipefail
 
-          echo "Package: $APP_PACKAGE"
+          mkdir -p "$LOG_DIR"
 
-          adb -s "$EMULATOR_SERIAL" shell dumpsys package "$APP_PACKAGE" |
-            grep -E "versionName=|versionCode=|primaryCpuAbi=|minSdk=" |
-            head -40 || true
-
-          echo "Launching application..."
+          echo "Launching $APP_PACKAGE ..."
 
           LAUNCH_OUTPUT="$(
             adb -s "$EMULATOR_SERIAL" shell monkey \
@@ -507,22 +584,22 @@ jobs:
               1 2>&1 || true
           )"
 
-          echo "$LAUNCH_OUTPUT"
+          echo "$LAUNCH_OUTPUT" | tee "$LOG_DIR/launch.log"
 
           if echo "$LAUNCH_OUTPUT" | grep -qi "No activities found"; then
-            echo "::error::No launcher activity found."
+            echo "::error::No launcher activity was found for $APP_PACKAGE."
             exit 1
           fi
 
-          sleep 10
+          sleep 5
 
-          echo "Foreground activity:"
-          adb -s "$EMULATOR_SERIAL" shell dumpsys activity activities |
-            grep -E "mResumedActivity|topResumedActivity" |
-            tail -10 || true
+          adb -s "$EMULATOR_SERIAL" shell dumpsys activity activities \
+            > "$LOG_DIR/activities-after-launch.txt" || true
+
+          echo "Launch command completed."
 
       # --------------------------------------------------
-      # 15. Set up Bun
+      # 17. Install Bun
       # --------------------------------------------------
 
       - name: Set up Bun
@@ -531,17 +608,22 @@ jobs:
           bun-version: "1.3.13"
 
       # --------------------------------------------------
-      # 16. Start authenticated serve-emu
+      # 18. Start serve-emu
       # --------------------------------------------------
 
-      - name: Start serve-emu
+      - name: Start browser emulator server
         shell: bash
         env:
           SERVE_EMU_TOKEN: ${{ secrets.SERVE_EMU_TOKEN }}
+          LOG_DIR: ${{ runner.temp }}/android-logs
         run: |
           set -euo pipefail
 
-          mkdir -p "$RUNNER_TEMP/android-logs"
+          mkdir -p "$LOG_DIR"
+
+          echo "Checking Android device..."
+
+          adb -s "$EMULATOR_SERIAL" get-state
 
           echo "Starting serve-emu..."
 
@@ -553,47 +635,47 @@ jobs:
             --max-fps 30 \
             --bit-rate 4000000 \
             --max-size 1280 \
-            > "$RUNNER_TEMP/android-logs/serve-emu.log" 2>&1 &
+            > "$LOG_DIR/serve-emu.log" 2>&1 &
 
-          echo $! > "$RUNNER_TEMP/serve-emu.pid"
+          echo "$!" > "$RUNNER_TEMP/serve-emu.pid"
 
           echo "Waiting for serve-emu..."
 
           READY=0
 
-          for i in $(seq 1 120); do
-            if curl --silent --fail \
+          for i in $(seq 1 60); do
+            if curl -fsS \
               -H "Authorization: Bearer $SERVE_EMU_TOKEN" \
               "http://127.0.0.1:${SERVE_EMU_PORT}/health" \
-              >/dev/null; then
+              > "$RUNNER_TEMP/serve-emu-health.json" 2>/dev/null; then
 
               READY=1
               break
             fi
 
             if ! kill -0 "$(cat "$RUNNER_TEMP/serve-emu.pid")" 2>/dev/null; then
-              echo "::error::serve-emu process exited."
-              break
+              echo "::error::serve-emu process exited unexpectedly."
+              tail -n 150 "$LOG_DIR/serve-emu.log" || true
+              exit 1
             fi
 
             sleep 2
           done
 
-          if [[ "$READY" != "1" ]]; then
+          if [[ "$READY" -ne 1 ]]; then
             echo "::error::serve-emu did not become ready."
 
-            sed -E \
-              's/(token=)[^ &]+/\1[REDACTED]/g' \
-              "$RUNNER_TEMP/android-logs/serve-emu.log" |
-              tail -150 || true
+            tail -n 150 "$LOG_DIR/serve-emu.log" || true
 
             exit 1
           fi
 
           echo "serve-emu is ready."
 
+          cat "$RUNNER_TEMP/serve-emu-health.json"
+
       # --------------------------------------------------
-      # 17. Install Cloudflare Tunnel
+      # 19. Download Cloudflare Tunnel
       # --------------------------------------------------
 
       - name: Install Cloudflare Tunnel
@@ -601,250 +683,315 @@ jobs:
         run: |
           set -euo pipefail
 
-          curl --fail --location \
+          CLOUDFLARED="$RUNNER_TEMP/cloudflared"
+
+          curl \
+            --fail \
+            --location \
             --retry 4 \
             --retry-all-errors \
-            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
-            --output "$RUNNER_TEMP/cloudflared"
+            --retry-delay 3 \
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" \
+            --output "$CLOUDFLARED"
 
-          chmod +x "$RUNNER_TEMP/cloudflared"
+          chmod +x "$CLOUDFLARED"
 
-          "$RUNNER_TEMP/cloudflared" --version
+          "$CLOUDFLARED" --version
+
+          echo "CLOUDFLARED=$CLOUDFLARED" >> "$GITHUB_ENV"
 
       # --------------------------------------------------
-      # 18. Start Cloudflare Quick Tunnel
+      # 20. Create Cloudflare Quick Tunnel
       # --------------------------------------------------
 
       - name: Start Cloudflare Quick Tunnel
         id: tunnel
         shell: bash
+        env:
+          SERVE_EMU_TOKEN: ${{ secrets.SERVE_EMU_TOKEN }}
+          LOG_DIR: ${{ runner.temp }}/android-logs
         run: |
           set -euo pipefail
 
-          mkdir -p "$RUNNER_TEMP/android-logs"
+          mkdir -p "$LOG_DIR"
 
           TUNNEL_URL=""
 
-          for attempt in 1 2 3; do
-            echo "Starting Cloudflare Quick Tunnel attempt $attempt..."
+          for ATTEMPT in 1 2 3; do
+            echo "Starting Cloudflare tunnel attempt $ATTEMPT/3..."
 
-            setsid "$RUNNER_TEMP/cloudflared" tunnel \
+            : > "$LOG_DIR/cloudflared.log"
+
+            setsid "$CLOUDFLARED" tunnel \
               --no-autoupdate \
               --url "http://127.0.0.1:${SERVE_EMU_PORT}" \
-              > "$RUNNER_TEMP/android-logs/cloudflared.log" 2>&1 &
+              > "$LOG_DIR/cloudflared.log" 2>&1 &
 
-            TUNNEL_PID=$!
-            echo "$TUNNEL_PID" > "$RUNNER_TEMP/cloudflared.pid"
+            CLOUDFLARED_PID=$!
 
-            for i in $(seq 1 60); do
+            echo "$CLOUDFLARED_PID" > "$RUNNER_TEMP/cloudflared.pid"
+
+            for i in $(seq 1 45); do
               TUNNEL_URL="$(
                 grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' \
-                  "$RUNNER_TEMP/android-logs/cloudflared.log" |
-                  head -n 1 || true
+                  "$LOG_DIR/cloudflared.log" \
+                | head -n 1 || true
               )"
 
               if [[ -n "$TUNNEL_URL" ]]; then
-                break
+                echo "Cloudflare URL detected."
+
+                if curl -fsS \
+                  --max-time 10 \
+                  -H "Authorization: Bearer $SERVE_EMU_TOKEN" \
+                  "$TUNNEL_URL/health" \
+                  > "$RUNNER_TEMP/tunnel-health.json" 2>/dev/null; then
+
+                  echo "Cloudflare tunnel health check passed."
+                  break
+                fi
               fi
 
-              if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+              if ! kill -0 "$CLOUDFLARED_PID" 2>/dev/null; then
+                echo "Cloudflared process exited."
                 break
               fi
 
               sleep 2
             done
 
-            if [[ -n "$TUNNEL_URL" ]]; then
+            if [[ -n "$TUNNEL_URL" ]] && curl -fsS \
+              --max-time 10 \
+              -H "Authorization: Bearer $SERVE_EMU_TOKEN" \
+              "$TUNNEL_URL/health" \
+              > /dev/null 2>&1; then
               break
             fi
 
-            kill -- "-$TUNNEL_PID" 2>/dev/null ||
-              kill "$TUNNEL_PID" 2>/dev/null || true
+            TUNNEL_URL=""
 
-            echo "Tunnel attempt $attempt failed."
+            echo "Tunnel attempt failed."
 
-            tail -n 60 "$RUNNER_TEMP/android-logs/cloudflared.log" || true
+            kill -- "-$CLOUDFLARED_PID" 2>/dev/null || true
+            kill "$CLOUDFLARED_PID" 2>/dev/null || true
 
-            if (( attempt < 3 )); then
-              sleep 10
-            fi
+            sleep 10
           done
 
           if [[ -z "$TUNNEL_URL" ]]; then
-            echo "::error::Cloudflare Quick Tunnel could not be created."
+            echo "::error::Unable to create a working Cloudflare Quick Tunnel."
+
+            tail -n 200 "$LOG_DIR/cloudflared.log" || true
+
             exit 1
           fi
 
-          echo "Tunnel created successfully."
+          echo "TUNNEL_URL=$TUNNEL_URL" >> "$GITHUB_ENV"
 
           echo "tunnel_url=$TUNNEL_URL" >> "$GITHUB_OUTPUT"
 
           {
-            echo "## Winzy Android Browser Emulator"
+            echo "## Winzy Android Emulator"
             echo ""
-            echo "[Open Android Emulator]($TUNNEL_URL)"
+            echo "**Status:** Online"
             echo ""
-            echo "### Login"
+            echo "**Browser URL:** $TUNNEL_URL"
             echo ""
-            echo "Open the link and append this query parameter:"
+            echo "For authentication, append:"
             echo ""
-            echo "\`?token=YOUR_SERVE_EMU_TOKEN\`"
+            echo '```text'
+            echo "?token=YOUR_SERVE_EMU_TOKEN"
+            echo '```'
             echo ""
-            echo "Use the value of your GitHub repository secret SERVE_EMU_TOKEN."
+            echo "Replace YOUR_SERVE_EMU_TOKEN with the value saved in your GitHub Actions secret."
             echo ""
-            echo "Package: \`$APP_PACKAGE\`"
+            echo "**Android package:** $APP_PACKAGE"
             echo ""
-            echo "Session: ${{ inputs.session_minutes }} minutes"
+            echo "**Android device:** $EMULATOR_SERIAL"
             echo ""
-            echo "Keep this workflow running while using the emulator."
+            echo "The session will remain active for the selected duration."
           } >> "$GITHUB_STEP_SUMMARY"
 
+          echo "Cloudflare tunnel is online."
+          echo "Public URL: $TUNNEL_URL"
+
       # --------------------------------------------------
-      # 19. Keep session alive
+      # 21. Keep emulator alive
       # --------------------------------------------------
 
-      - name: Keep emulator session alive
+      - name: Keep Android emulator online
         shell: bash
         env:
-          SESSION_MINUTES: ${{ inputs.session_minutes }}
           SERVE_EMU_TOKEN: ${{ secrets.SERVE_EMU_TOKEN }}
         run: |
           set -euo pipefail
 
-          TOTAL_SECONDS=$(( SESSION_MINUTES * 60 ))
+          END_TIME=$(( $(date +%s) + SESSION_SECONDS ))
 
-          echo "Android emulator is online."
-          echo "Package: $APP_PACKAGE"
-          echo "Duration: $SESSION_MINUTES minutes"
+          echo "Android emulator is now online."
+          echo "Session duration: $((SESSION_SECONDS / 60)) minutes."
+          echo "Public URL: $TUNNEL_URL"
 
-          for (( elapsed=0; elapsed<TOTAL_SECONDS; elapsed+=15 )); do
+          ELAPSED=0
+
+          while (( $(date +%s) < END_TIME )); do
+            sleep 15
+
+            ELAPSED=$((ELAPSED + 15))
 
             if ! adb -s "$EMULATOR_SERIAL" get-state >/dev/null 2>&1; then
               echo "::error::Android emulator disconnected."
               exit 1
             fi
 
-            if ! curl --silent --fail \
-              -H "Authorization: Bearer $SERVE_EMU_TOKEN" \
-              "http://127.0.0.1:${SERVE_EMU_PORT}/health" \
-              >/dev/null; then
-
-              echo "::error::serve-emu health check failed."
-              exit 1
-            fi
-
-            if [[ -f "$RUNNER_TEMP/cloudflared.pid" ]] &&
-               ! kill -0 "$(cat "$RUNNER_TEMP/cloudflared.pid")" 2>/dev/null; then
-              echo "::error::Cloudflare Tunnel stopped."
-              exit 1
-            fi
-
-            if [[ -f "$RUNNER_TEMP/serve-emu.pid" ]] &&
-               ! kill -0 "$(cat "$RUNNER_TEMP/serve-emu.pid")" 2>/dev/null; then
+            if ! kill -0 "$(cat "$RUNNER_TEMP/serve-emu.pid")" 2>/dev/null; then
               echo "::error::serve-emu stopped."
               exit 1
             fi
 
-            sleep 15
+            if ! kill -0 "$(cat "$RUNNER_TEMP/cloudflared.pid")" 2>/dev/null; then
+              echo "::error::Cloudflare tunnel stopped."
+              exit 1
+            fi
+
+            if (( ELAPSED % 60 == 0 )); then
+              if ! curl -fsS \
+                -H "Authorization: Bearer $SERVE_EMU_TOKEN" \
+                "http://127.0.0.1:${SERVE_EMU_PORT}/health" \
+                > /dev/null; then
+
+                echo "::error::serve-emu health check failed."
+                exit 1
+              fi
+
+              echo "Session active: $((ELAPSED / 60)) minutes elapsed."
+            fi
           done
 
           echo "Requested session duration completed."
 
       # --------------------------------------------------
-      # 20. Collect diagnostics
+      # 22. Collect diagnostics
       # --------------------------------------------------
 
-      - name: Collect diagnostics
+      - name: Collect Android diagnostics
         if: always()
         shell: bash
         env:
           SERVE_EMU_TOKEN: ${{ secrets.SERVE_EMU_TOKEN }}
+          LOG_DIR: ${{ runner.temp }}/android-logs
         run: |
           set +e
 
-          LOG_DIR="$RUNNER_TEMP/android-logs"
           mkdir -p "$LOG_DIR"
 
-          adb devices -l > "$LOG_DIR/adb-devices.txt" 2>&1
+          echo "Collecting Android diagnostics..."
 
-          adb -s "$EMULATOR_SERIAL" logcat -d -t 4000 \
-            > "$LOG_DIR/logcat.txt" 2>&1
+          adb devices -l \
+            > "$LOG_DIR/adb-devices.txt" 2>&1
 
           adb -s "$EMULATOR_SERIAL" shell getprop \
-            > "$LOG_DIR/device-properties.txt" 2>&1
-
-          adb -s "$EMULATOR_SERIAL" shell dumpsys meminfo \
-            > "$LOG_DIR/memory-info.txt" 2>&1
+            > "$LOG_DIR/android-properties.txt" 2>&1
 
           adb -s "$EMULATOR_SERIAL" shell pm list packages -3 \
             > "$LOG_DIR/installed-packages.txt" 2>&1
 
-          if [[ -n "${SERVE_EMU_TOKEN:-}" ]]; then
-            python3 - "$LOG_DIR" "$SERVE_EMU_TOKEN" <<'PY'
-          import pathlib
-          import re
-          import sys
+          adb -s "$EMULATOR_SERIAL" shell dumpsys meminfo \
+            > "$LOG_DIR/memory-info.txt" 2>&1
 
-          folder = pathlib.Path(sys.argv[1])
-          secret = sys.argv[2]
+          adb -s "$EMULATOR_SERIAL" shell dumpsys activity activities \
+            > "$LOG_DIR/activity-info.txt" 2>&1
 
-          for path in folder.glob("*.log"):
-              try:
-                  content = path.read_text(errors="replace")
-                  content = content.replace(secret, "[REDACTED]")
-                  content = re.sub(
-                      r"([?&]token=)[^&\s]+",
-                      r"\1[REDACTED]",
-                      content
-                  )
-                  path.write_text(content)
-              except Exception:
-                  pass
-          PY
+          adb -s "$EMULATOR_SERIAL" logcat -d -v threadtime -t 8000 \
+            > "$LOG_DIR/logcat.txt" 2>&1
+
+          if [[ -f "$RUNNER_TEMP/emulator.pid" ]]; then
+            cp "$LOG_DIR/emulator.log" "$LOG_DIR/emulator-final.log" 2>/dev/null || true
           fi
 
+          if [[ -f "$RUNNER_TEMP/serve-emu-health.json" ]]; then
+            cp "$RUNNER_TEMP/serve-emu-health.json" "$LOG_DIR/serve-emu-health.json"
+          fi
+
+          if [[ -f "$RUNNER_TEMP/tunnel-health.json" ]]; then
+            cp "$RUNNER_TEMP/tunnel-health.json" "$LOG_DIR/tunnel-health.json"
+          fi
+
+          # Remove the authentication token from text logs.
+          python3 - "$SERVE_EMU_TOKEN" "$LOG_DIR" <<'PY'
+          import pathlib
+          import sys
+
+          token = sys.argv[1]
+          root = pathlib.Path(sys.argv[2])
+
+          if not token:
+              raise SystemExit(0)
+
+          for path in root.rglob("*"):
+              if not path.is_file():
+                  continue
+
+              try:
+                  content = path.read_text(
+                      encoding="utf-8",
+                      errors="strict"
+                  )
+              except Exception:
+                  continue
+
+              if token in content:
+                  path.write_text(
+                      content.replace(token, "[REDACTED]"),
+                      encoding="utf-8"
+                  )
+
+          print("Diagnostic token redaction completed.")
+          PY
+
           echo "Diagnostics collected."
+          find "$LOG_DIR" -maxdepth 1 -type f -printf '%f\n' || true
 
       # --------------------------------------------------
-      # 21. Upload diagnostics
+      # 23. Upload logs
       # --------------------------------------------------
 
-      - name: Upload diagnostics
+      - name: Upload diagnostic logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: winzy-android-diagnostics
+          name: winzy-android-diagnostics-${{ github.run_number }}
           path: ${{ runner.temp }}/android-logs/
           if-no-files-found: warn
           retention-days: 5
 
       # --------------------------------------------------
-      # 22. Cleanup
+      # 24. Clean up
       # --------------------------------------------------
 
-      - name: Stop background processes
+      - name: Stop emulator and background services
         if: always()
         shell: bash
         run: |
           set +e
 
-          stop_group() {
-            local name="$1"
-            local pid_file="$RUNNER_TEMP/${name}.pid"
+          echo "Stopping background services..."
 
-            if [[ -s "$pid_file" ]]; then
-              local pid
-              pid="$(cat "$pid_file")"
+          for PID_FILE in \
+            "$RUNNER_TEMP/cloudflared.pid" \
+            "$RUNNER_TEMP/serve-emu.pid" \
+            "$RUNNER_TEMP/emulator.pid"
+          do
+            if [[ -f "$PID_FILE" ]]; then
+              PID="$(cat "$PID_FILE")"
 
-              kill -- "-$pid" 2>/dev/null ||
-                kill "$pid" 2>/dev/null || true
+              if [[ "$PID" =~ ^[0-9]+$ ]]; then
+                kill -TERM -- "-$PID" 2>/dev/null || true
+                kill -TERM "$PID" 2>/dev/null || true
+              fi
             fi
-          }
+          done
 
-          stop_group cloudflared
-          stop_group serve-emu
-
-          timeout 8s adb -s "$EMULATOR_SERIAL" emu kill \
-            2>/dev/null || true
+          adb emu kill || true
 
           echo "Cleanup completed."
