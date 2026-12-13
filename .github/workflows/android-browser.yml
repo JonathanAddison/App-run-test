@@ -1,4 +1,4 @@
-name: Winzy Android Browser Emulator
+name: Bazaar Android Browser Emulator
 
 on:
   workflow_dispatch:
@@ -8,48 +8,53 @@ on:
         required: true
         default: "180"
         type: string
-      app_package:
-        description: "Android package to launch"
+      apk_path:
+        description: "Path to the Bazaar APK inside the repository"
         required: true
-        default: "com.winzy.app"
+        default: "Bazaar_30.4.0.apk"
+        type: string
+      app_package:
+        description: "Optional package override (normally detected from the APK)"
+        required: false
+        default: ""
         type: string
       app_activity:
-        description: "Fully qualified or relative launch Activity"
-        required: true
-        default: "com.winzy.app.MainActivity"
+        description: "Optional launcher Activity override (normally detected from the APK)"
+        required: false
+        default: ""
         type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: winzy-android-browser
+  group: android-browser-emulator
   cancel-in-progress: true
 
 jobs:
   emulator:
-    name: Install Winzy and expose Android emulator
+    name: Install Bazaar and expose Android emulator
     runs-on: ubuntu-24.04
     timeout-minutes: 350
 
     env:
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
       ANDROID_HOME: /usr/local/lib/android/sdk
-      AVD_NAME: Winzy_API_30
+      AVD_NAME: Bazaar_API_30
       EMULATOR_SERIAL: emulator-5554
       SERVE_EMU_PORT: "3300"
-      BUNDLETOOL_VERSION: "1.18.3"
       # Pin the upstream source so the locally patched browser UI is reproducible.
       SERVE_EMU_REF: "71adcd73e274b24bc5c77f763cfbf483700a0494"
 
     steps:
-      - name: Checkout workflow and Winzy APKS
+      - name: Checkout repository and Bazaar APK
         uses: actions/checkout@v4
 
       - name: Validate configuration
         shell: bash
         env:
           SESSION_MINUTES: ${{ inputs.session_minutes }}
+          APK_PATH_INPUT: ${{ inputs.apk_path }}
           APP_PACKAGE_INPUT: ${{ inputs.app_package }}
           APP_ACTIVITY_INPUT: ${{ inputs.app_activity }}
           SERVE_EMU_TOKEN: ${{ secrets.SERVE_EMU_TOKEN }}
@@ -60,14 +65,21 @@ jobs:
           [[ "$SERVE_EMU_TOKEN" =~ ^[A-Za-z0-9._~-]+$ ]] || { echo "::error::SERVE_EMU_TOKEN has unsupported characters."; exit 1; }
           [[ "$SESSION_MINUTES" =~ ^[0-9]+$ ]] || { echo "::error::Session duration must be numeric."; exit 1; }
           (( SESSION_MINUTES >= 1 && SESSION_MINUTES <= 330 )) || { echo "::error::Session duration must be between 1 and 330 minutes."; exit 1; }
-          [[ "$APP_PACKAGE_INPUT" =~ ^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$ ]] || { echo "::error::Invalid Android package name."; exit 1; }
-          [[ "$APP_ACTIVITY_INPUT" =~ ^(\.?[A-Za-z][A-Za-z0-9_.$]*|[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_.$]*)+)$ ]] || { echo "::error::Invalid Activity class name."; exit 1; }
+          [[ -n "$APK_PATH_INPUT" && "$APK_PATH_INPUT" != /* && "$APK_PATH_INPUT" != *".."* ]] || { echo "::error::APK path must be a repository-relative path without '..'."; exit 1; }
+          [[ "$APK_PATH_INPUT" == *.apk || "$APK_PATH_INPUT" == *.APK ]] || { echo "::error::APK path must end in .apk."; exit 1; }
+          if [[ -n "$APP_PACKAGE_INPUT" ]]; then
+            [[ "$APP_PACKAGE_INPUT" =~ ^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$ ]] || { echo "::error::Invalid Android package override."; exit 1; }
+          fi
+          if [[ -n "$APP_ACTIVITY_INPUT" ]]; then
+            [[ "$APP_ACTIVITY_INPUT" =~ ^(\.?[A-Za-z][A-Za-z0-9_.$]*|[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_.$]*)+)$ ]] || { echo "::error::Invalid Activity override."; exit 1; }
+          fi
           {
             echo "SESSION_SECONDS=$((SESSION_MINUTES * 60))"
+            echo "APK_PATH_INPUT=$APK_PATH_INPUT"
             echo "APP_PACKAGE_INPUT=$APP_PACKAGE_INPUT"
             echo "APP_ACTIVITY_INPUT=$APP_ACTIVITY_INPUT"
           } >> "$GITHUB_ENV"
-          echo "Configuration validated: package=$APP_PACKAGE_INPUT activity=$APP_ACTIVITY_INPUT duration=${SESSION_MINUTES}m"
+          echo "Configuration validated: apk=$APK_PATH_INPUT package_override=${APP_PACKAGE_INPUT:-<auto>} activity_override=${APP_ACTIVITY_INPUT:-<auto>} duration=${SESSION_MINUTES}m"
 
       - name: Check KVM acceleration
         shell: bash
@@ -177,236 +189,113 @@ jobs:
             adb devices -l
           } | tee "$LOG_DIR/device-info.txt"
 
-      - name: Inspect and classify Winzy APKS archive
-        id: archive
+      - name: Inspect Bazaar APK and detect launch component
+        id: targetapp
         shell: bash
         env:
           LOG_DIR: ${{ runner.temp }}/android-logs
         run: |
           set -euo pipefail
-          ARCHIVE="$GITHUB_WORKSPACE/Winzy_1.2.2.apks"
-          EXTRACT_DIR="$RUNNER_TEMP/winzy-apks"
-          [[ -f "$ARCHIVE" ]] || { echo "::error::Winzy_1.2.2.apks is missing from the repository root."; exit 1; }
-          python3 - "$ARCHIVE" "$EXTRACT_DIR" "$GITHUB_OUTPUT" "$LOG_DIR/apks-inspection.txt" <<'PY'
-          import pathlib, sys, zipfile
-          archive = pathlib.Path(sys.argv[1])
-          out_dir = pathlib.Path(sys.argv[2])
-          output = pathlib.Path(sys.argv[3])
-          report = pathlib.Path(sys.argv[4])
-          try:
-              with zipfile.ZipFile(archive) as zf:
-                  files = [i for i in zf.infolist() if not i.is_dir()]
-                  bad = zf.testzip()
-                  if bad:
-                      raise SystemExit(f"ZIP CRC failure: {bad}")
-                  apk_infos = [i for i in files if i.filename.lower().endswith('.apk')]
-                  has_toc = any(i.filename == 'toc.pb' for i in files)
-                  lines = [f"Archive={archive.name}", f"Bytes={archive.stat().st_size}",
-                           f"Entries={len(files)}", f"APK entries={len(apk_infos)}",
-                           f"root toc.pb={'present' if has_toc else 'absent'}"]
-                  lines += ["  " + i.filename for i in files[:160]]
-                  report.parent.mkdir(parents=True, exist_ok=True)
-                  report.write_text('\n'.join(lines) + '\n', encoding='utf-8')
-                  print('\n'.join(lines))
-                  if has_toc:
-                      if not apk_infos:
-                          raise SystemExit('toc.pb exists but there are no APK entries')
-                      mode, single, apk_dir = 'bundletool', '', ''
-                  else:
-                      if not apk_infos:
-                          raise SystemExit('No toc.pb and no APK entries found')
-                      out_dir.mkdir(parents=True, exist_ok=True)
-                      universal = [i for i in apk_infos if pathlib.PurePosixPath(i.filename).name.lower() in ('universal.apk', 'universal_standalone.apk')]
-                      if len(universal) > 1:
-                          raise SystemExit('Multiple universal APKs found; refusing to guess')
-                      if len(universal) == 1 or len(apk_infos) == 1:
-                          chosen = universal[0] if universal else apk_infos[0]
-                          target = out_dir / 'universal.apk'
-                          with zf.open(chosen) as src, target.open('wb') as dst:
-                              while chunk := src.read(1024 * 1024): dst.write(chunk)
-                          mode, single, apk_dir = 'single', str(target), ''
-                      else:
-                          for index, info in enumerate(apk_infos, 1):
-                              name = pathlib.PurePosixPath(info.filename).name
-                              if not name or name in ('.', '..'):
-                                  raise SystemExit(f'Unsafe APK entry path: {info.filename!r}')
-                              target = out_dir / f'{index:03d}_{name}'
-                              with zf.open(info) as src, target.open('wb') as dst:
-                                  while chunk := src.read(1024 * 1024): dst.write(chunk)
-                          mode, single, apk_dir = 'splits', '', str(out_dir)
-                  with output.open('a', encoding='utf-8') as f:
-                      f.write(f'mode={mode}\n')
-                      f.write(f'single_apk={single}\n')
-                      f.write(f'apk_dir={apk_dir}\n')
-                  print(f'Install mode: {mode}')
-          except zipfile.BadZipFile as exc:
-              raise SystemExit(f'Invalid ZIP/APKS archive: {exc}')
+          mkdir -p "$LOG_DIR"
+          APK_PATH="$GITHUB_WORKSPACE/$APK_PATH_INPUT"
+          APK_REAL="$(realpath -e "$APK_PATH" 2>/dev/null || true)"
+          [[ -n "$APK_REAL" && -f "$APK_REAL" ]] || { echo "::error::APK not found in repository: $APK_PATH_INPUT"; exit 1; }
+          case "$APK_REAL" in
+            "$GITHUB_WORKSPACE"/*) ;;
+            *) echo "::error::APK path resolves outside the checked-out repository."; exit 1 ;;
+          esac
+          unzip -tq "$APK_REAL" >/dev/null || { echo "::error::The selected APK is not a valid ZIP/APK file."; exit 1; }
+          AAPT="$(find "$ANDROID_SDK_ROOT/build-tools" -maxdepth 2 -type f -name aapt -perm -111 | sort -V | tail -n 1)"
+          [[ -x "$AAPT" ]] || { echo "::error::aapt was not found."; exit 1; }
+          "$AAPT" dump badging "$APK_REAL" > "$LOG_DIR/apk-badging.txt"
+          python3 - "$APK_REAL" "$LOG_DIR/apk-badging.txt" "$APP_PACKAGE_INPUT" "$APP_ACTIVITY_INPUT" "$GITHUB_ENV" "$GITHUB_OUTPUT" "$LOG_DIR/apk-inspection.txt" <<'PY'
+          import pathlib, re, sys, zipfile
+          apk = pathlib.Path(sys.argv[1])
+          badging_path = pathlib.Path(sys.argv[2])
+          expected_package, activity_override = sys.argv[3:5]
+          github_env, github_output, report = map(pathlib.Path, sys.argv[5:8])
+          badging = badging_path.read_text(encoding='utf-8', errors='replace')
+          package_match = re.search(r"^package: name='([^']+)'(?:\s+versionCode='([^']*)')?(?:\s+versionName='([^']*)')?", badging, re.M)
+          if not package_match:
+              raise SystemExit('aapt could not identify the Android package in the APK')
+          package, version_code, version_name = package_match.group(1, 2, 3)
+          launcher_match = re.search(r"^launchable-activity: name='([^']+)'", badging, re.M)
+          launcher = launcher_match.group(1) if launcher_match else ''
+          if expected_package and expected_package != package:
+              raise SystemExit(f'Package override {expected_package!r} does not match APK package {package!r}')
+          activity = activity_override or launcher
+          if not activity:
+              raise SystemExit('No launchable Activity was found. Set the app_activity workflow input explicitly.')
+          if activity.startswith('.'):
+              activity = package + activity
+          elif '.' not in activity:
+              activity = package + '.' + activity
+          if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_.$]*)+', activity):
+              raise SystemExit(f'Invalid resolved Activity class: {activity!r}')
+          with zipfile.ZipFile(apk) as zf:
+              abis = sorted({m.split('/')[1] for m in zf.namelist() if m.startswith('lib/') and len(m.split('/')) > 2 and m.endswith('.so')})
+              native = ','.join(abis) if abis else 'none'
+          values = {
+              'APP_PACKAGE': package,
+              'APP_ACTIVITY': activity,
+              'APP_APK_ABIS': native,
+          }
+          with github_env.open('a', encoding='utf-8') as f:
+              for key, value in values.items():
+                  f.write(f'{key}={value}\n')
+          with github_output.open('a', encoding='utf-8') as f:
+              f.write(f'package={package}\nactivity={activity}\nversion_code={version_code or ""}\nversion_name={version_name or ""}\nabis={native}\n')
+          report.write_text(
+              f'APK={apk.name}\nBytes={apk.stat().st_size}\nPackage={package}\n'
+              f'VersionCode={version_code or "unknown"}\nVersionName={version_name or "unknown"}\n'
+              f'LauncherActivity={launcher or "not declared"}\nSelectedActivity={activity}\nNativeABIs={native}\n',
+              encoding='utf-8',
+          )
+          print(report.read_text(encoding='utf-8'))
           PY
 
-      - name: Set up Bundletool
-        if: steps.archive.outputs.mode == 'bundletool'
-        shell: bash
-        run: |
-          set -euo pipefail
-          JAR="$RUNNER_TEMP/bundletool-all-${BUNDLETOOL_VERSION}.jar"
-          curl --fail --location --retry 5 --retry-all-errors --retry-delay 3 \
-            "https://github.com/google/bundletool/releases/download/${BUNDLETOOL_VERSION}/bundletool-all-${BUNDLETOOL_VERSION}.jar" \
-            --output "$JAR"
-          test -s "$JAR"
-          echo "BUNDLETOOL_JAR=$JAR" >> "$GITHUB_ENV"
-          java -jar "$JAR" version || true
-
-      - name: Install Winzy APK archive
+      - name: Install Bazaar APK
         id: install
         shell: bash
         env:
           LOG_DIR: ${{ runner.temp }}/android-logs
-          APK_MODE: ${{ steps.archive.outputs.mode }}
-          SINGLE_APK: ${{ steps.archive.outputs.single_apk }}
-          APK_DIR: ${{ steps.archive.outputs.apk_dir }}
         run: |
           set -euo pipefail
           mkdir -p "$LOG_DIR"
-          AAPT="$(find "$ANDROID_SDK_ROOT/build-tools" -maxdepth 2 -type f -name aapt -perm -111 | sort -V | tail -n 1)"
-          [[ -x "$AAPT" ]] || { echo "::error::aapt was not found."; exit 1; }
-
-          if [[ "$APK_MODE" == bundletool ]]; then
-            SPEC="$RUNNER_TEMP/device-spec.json"
-            java -jar "$BUNDLETOOL_JAR" get-device-spec --output="$SPEC" --device-id="$EMULATOR_SERIAL"
-            cat "$SPEC"
-            java -jar "$BUNDLETOOL_JAR" install-apks --apks="$GITHUB_WORKSPACE/Winzy_1.2.2.apks" --device-id="$EMULATOR_SERIAL"
-          else
-            if [[ "$APK_MODE" == single ]]; then
-              [[ -f "$SINGLE_APK" ]] || { echo "::error::Extracted universal APK not found."; exit 1; }
-              APK_FILES=("$SINGLE_APK")
-            elif [[ "$APK_MODE" == splits ]]; then
-              mapfile -d '' APK_FILES < <(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' -print0 | sort -z)
-              (( ${#APK_FILES[@]} >= 2 )) || { echo "::error::Split archive contains fewer than two APKs."; exit 1; }
+          APK_PATH="$GITHUB_WORKSPACE/$APK_PATH_INPUT"
+          if ! adb -s "$EMULATOR_SERIAL" install -r "$APK_PATH" > "$LOG_DIR/apk-install.txt" 2>&1; then
+            cat "$LOG_DIR/apk-install.txt"
+            if grep -q 'INSTALL_FAILED_NO_MATCHING_ABIS' "$LOG_DIR/apk-install.txt"; then
+              echo "::error::This APK contains native libraries that the x86_64 emulator cannot load. Use a universal APK with x86/x86_64 support or an emulator image matching the APK ABI. Detected APK ABIs: ${APP_APK_ABIS:-unknown}."
             else
-              echo "::error::Unknown archive type: $APK_MODE"; exit 1
+              echo "::error::Android could not install the selected APK. See apk-install.txt in the diagnostics artifact."
             fi
-
-            python3 - "$AAPT" "$APP_PACKAGE_INPUT" "$RUNNER_TEMP/apk-install-order.txt" "${APK_FILES[@]}" <<'PY'
-          import pathlib, re, subprocess, sys
-          aapt, expected, order_file = sys.argv[1:4]
-          paths = [pathlib.Path(x) for x in sys.argv[4:]]
-          def aapt_out(*args):
-              p = subprocess.run([aapt, *args], text=True, capture_output=True)
-              if p.returncode: raise SystemExit(p.stderr.strip() or 'aapt failed')
-              return p.stdout
-          records = []
-          for path in paths:
-              badging = aapt_out('dump', 'badging', str(path))
-              m = re.search(r"^package: name='([^']+)'(?:\s+versionCode='([^']*)')?", badging, re.M)
-              if not m: raise SystemExit(f'Cannot read package from {path.name}')
-              manifest = aapt_out('dump', 'xmltree', str(path), 'AndroidManifest.xml')
-              sm = re.search(r'^\s*A:\s+split(?:\s*\([^)]*\))?="([^"]*)"', manifest, re.M)
-              split = sm.group(1) if sm else ''
-              # Some third-party .apks exporters rely on split filenames rather
-              # than a visible manifest split attribute. Preserve those labels.
-              if not split and re.search(r'(?:^|[_-])(?:split|config)[_.-]', path.name, re.I):
-                  split = path.stem
-              records.append((path, m.group(1), m.group(2) or '', split))
-          packages = {r[1] for r in records}
-          versions = {r[2] for r in records}
-          if len(packages) != 1: raise SystemExit('APKS contains more than one application package')
-          if len(versions) != 1: raise SystemExit('APK entries have different versionCode values')
-          package = next(iter(packages))
-          if package != expected: raise SystemExit(f'APK package {package!r} does not match selected package {expected!r}')
-          if len(records) == 1:
-              if records[0][3]: raise SystemExit('Only a split APK was found; base APK is missing')
-              ordered = [records[0][0]]
-          else:
-              bases = [r for r in records if not r[3]]
-              splits = [r for r in records if r[3]]
-              if len(bases) != 1: raise SystemExit(f'Expected one base APK, found {len(bases)}')
-              names = [r[3] for r in splits]
-              if len(names) != len(set(names)): raise SystemExit('Duplicate split names found')
-              ordered = [bases[0][0]] + [r[0] for r in sorted(splits, key=lambda r: r[3])]
-          pathlib.Path(order_file).write_text('\n'.join(map(str, ordered)) + '\n', encoding='utf-8')
-          for p, pkg, version, split in records:
-              print(f'{p.name}: package={pkg} versionCode={version} split={split or "<base>"}')
-          PY
-            mapfile -t APK_ORDER < "$RUNNER_TEMP/apk-install-order.txt"
-            if (( ${#APK_ORDER[@]} == 1 )); then
-              adb -s "$EMULATOR_SERIAL" install -r "${APK_ORDER[0]}"
-            else
-              adb -s "$EMULATOR_SERIAL" install-multiple -r "${APK_ORDER[@]}"
-            fi
+            exit 1
           fi
-
-          PACKAGE_PATH="$(adb -s "$EMULATOR_SERIAL" shell pm path "$APP_PACKAGE_INPUT" 2>/dev/null | tr -d '\r' || true)"
-          [[ -n "$PACKAGE_PATH" ]] || { echo "::error::Package $APP_PACKAGE_INPUT is not installed after install."; exit 1; }
+          cat "$LOG_DIR/apk-install.txt"
+          PACKAGE_PATH="$(adb -s "$EMULATOR_SERIAL" shell pm path "$APP_PACKAGE" 2>/dev/null | tr -d '\r' || true)"
+          [[ -n "$PACKAGE_PATH" ]] || { echo "::error::Package $APP_PACKAGE is not installed after APK installation."; exit 1; }
           echo "$PACKAGE_PATH" | tee "$LOG_DIR/application-path.txt"
-          echo "APP_PACKAGE=$APP_PACKAGE_INPUT" >> "$GITHUB_ENV"
-
-          adb -s "$EMULATOR_SERIAL" shell dumpsys package "$APP_PACKAGE_INPUT" \
+          adb -s "$EMULATOR_SERIAL" shell dumpsys package "$APP_PACKAGE" \
             > "$LOG_DIR/package-dump-before-launch.txt" 2>&1 || true
-          adb -s "$EMULATOR_SERIAL" shell cmd package resolve-activity --brief "$APP_PACKAGE_INPUT" \
+          adb -s "$EMULATOR_SERIAL" shell cmd package resolve-activity --brief "$APP_PACKAGE" \
             > "$LOG_DIR/resolved-launch-activity.txt" 2>&1 || true
+          echo "Installed package=$APP_PACKAGE activity=$APP_ACTIVITY"
 
-      - name: Decompile installed Winzy touch code for diagnostics
+      - name: Capture installed app metadata
         shell: bash
         env:
           LOG_DIR: ${{ runner.temp }}/android-logs
         run: |
-          set +e
-          mkdir -p "$LOG_DIR" "$RUNNER_TEMP/winzy-installed-apks"
-          mapfile -t REMOTE_APKS < <(adb -s "$EMULATOR_SERIAL" shell pm path "$APP_PACKAGE" | tr -d '\r' | sed 's/^package://')
-          LOCAL_APKS=()
-          INDEX=0
-          for REMOTE_APK in "${REMOTE_APKS[@]}"; do
-            [[ -n "$REMOTE_APK" ]] || continue
-            INDEX=$((INDEX + 1))
-            LOCAL="$RUNNER_TEMP/winzy-installed-apks/$(printf '%02d' "$INDEX")-$(basename "$REMOTE_APK")"
-            adb -s "$EMULATOR_SERIAL" pull "$REMOTE_APK" "$LOCAL" >> "$LOG_DIR/apk-pull.log" 2>&1
-            [[ -s "$LOCAL" ]] && LOCAL_APKS+=("$LOCAL")
-          done
-          if (( ${#LOCAL_APKS[@]} == 0 )); then
-            echo "JADX skipped: installed APK files could not be pulled." | tee "$LOG_DIR/jadx-status.txt"
-            exit 0
-          fi
+          set -euo pipefail
+          mkdir -p "$LOG_DIR"
+          adb -s "$EMULATOR_SERIAL" shell pm path "$APP_PACKAGE" > "$LOG_DIR/installed-apk-paths.txt" 2>&1 || true
+          adb -s "$EMULATOR_SERIAL" shell dumpsys package "$APP_PACKAGE" > "$LOG_DIR/installed-app-package.txt" 2>&1 || true
+          adb -s "$EMULATOR_SERIAL" shell cmd package resolve-activity --brief "$APP_PACKAGE" > "$LOG_DIR/installed-app-launcher.txt" 2>&1 || true
+          adb -s "$EMULATOR_SERIAL" shell pm list packages -f "$APP_PACKAGE" > "$LOG_DIR/installed-app-list.txt" 2>&1 || true
+          echo "Installed application metadata captured."
 
-          JADX_URL="$(curl -fsSL --retry 3 --retry-all-errors https://api.github.com/repos/skylot/jadx/releases/latest \
-            | jq -r '.assets[] | select(.name | test("^jadx-[0-9]+(\\.[0-9]+)*\\.zip$")) | .browser_download_url' | head -n 1)"
-          if [[ -z "$JADX_URL" || "$JADX_URL" == "null" ]]; then
-            echo "JADX skipped: latest official release asset was not found." | tee "$LOG_DIR/jadx-status.txt"
-            exit 0
-          fi
-          curl --fail --location --retry 4 --retry-all-errors --retry-delay 2 \
-            "$JADX_URL" --output "$RUNNER_TEMP/jadx.zip" || {
-              echo "JADX download failed; continuing without decompilation." | tee "$LOG_DIR/jadx-status.txt"
-              exit 0
-            }
-          mkdir -p "$RUNNER_TEMP/jadx"
-          unzip -q -o "$RUNNER_TEMP/jadx.zip" -d "$RUNNER_TEMP/jadx"
-          JADX_BIN="$(find "$RUNNER_TEMP/jadx" -type f -path '*/bin/jadx' -perm -u+x | head -n 1)"
-          if [[ -z "$JADX_BIN" ]]; then
-            echo "JADX executable not found in release archive." | tee "$LOG_DIR/jadx-status.txt"
-            exit 0
-          fi
-          OUT="$RUNNER_TEMP/winzy-jadx-output"
-          timeout 240s "$JADX_BIN" -j 2 -d "$OUT" "${LOCAL_APKS[@]}" \
-            > "$LOG_DIR/jadx.log" 2>&1
-          JADX_STATUS=$?
-          echo "JADX exit status: $JADX_STATUS" | tee "$LOG_DIR/jadx-status.txt"
-          MAIN_SOURCE="$(find "$OUT/sources" -path '*/com/winzy/app/MainActivity.java' -print -quit 2>/dev/null)"
-          if [[ -n "$MAIN_SOURCE" ]]; then
-            cp "$MAIN_SOURCE" "$LOG_DIR/MainActivity.java"
-            echo "MainActivity source found: $MAIN_SOURCE" >> "$LOG_DIR/jadx-status.txt"
-          else
-            find "$OUT/sources" -iname '*MainActivity*' -type f -print \
-              > "$LOG_DIR/main-activity-candidates.txt" 2>/dev/null || true
-            echo "Expected com.winzy.app.MainActivity.java was not located." >> "$LOG_DIR/jadx-status.txt"
-          fi
-          if [[ -d "$OUT/sources/com/winzy/app" ]]; then
-            grep -RniE 'dispatchTouchEvent|onTouchEvent|onGenericMotionEvent|setOnTouchListener|MotionEvent|GestureDetector|WebView|touchstart|pointerdown' \
-              "$OUT/sources/com/winzy/app" > "$LOG_DIR/winzy-touch-symbols.txt" 2>/dev/null || true
-            (cd "$OUT/sources" && zip -qr "$LOG_DIR/winzy-app-sources.zip" com/winzy/app) || true
-          fi
-          echo "Winzy Activity and touch-handler source extraction finished."
-
-      - name: Launch Winzy using its explicit MainActivity
+      - name: Launch installed Bazaar application (non-blocking diagnostic)
         shell: bash
         env:
           LOG_DIR: ${{ runner.temp }}/android-logs
@@ -414,15 +303,14 @@ jobs:
           set -euo pipefail
           mkdir -p "$LOG_DIR"
           adb -s "$EMULATOR_SERIAL" logcat -c
-          COMPONENT="${APP_PACKAGE}/${APP_ACTIVITY_INPUT}"
-          echo "Starting explicit component: $COMPONENT"
+          COMPONENT="${APP_PACKAGE}/${APP_ACTIVITY}"
+          echo "Starting detected component: $COMPONENT"
           START_OUTPUT="$(adb -s "$EMULATOR_SERIAL" shell am start -W -n "$COMPONENT" 2>&1 | tr -d '\r' || true)"
           printf '%s\n' "$START_OUTPUT" | tee "$LOG_DIR/launch.log"
-          if grep -Eiq 'Error type|Error:|Exception|unable to resolve|does not exist|SecurityException' <<< "$START_OUTPUT"; then
-            echo "::error::Android rejected the explicit MainActivity launch. See launch.log and logcat."; exit 1
-          fi
-          if ! grep -Eqi '^Status:[[:space:]]*ok$|^Activity:' <<< "$START_OUTPUT"; then
-            echo "::error::No successful ActivityManager launch result was returned."; exit 1
+          LAUNCH_ACCEPTED=0
+          if ! grep -Eiq 'Error type|Error:|Exception|unable to resolve|does not exist|SecurityException' <<< "$START_OUTPUT" \
+             && grep -Eqi '^Status:[[:space:]]*ok$|^Activity:' <<< "$START_OUTPUT"; then
+            LAUNCH_ACCEPTED=1
           fi
           sleep 6
           adb -s "$EMULATOR_SERIAL" shell pidof "$APP_PACKAGE" \
@@ -435,13 +323,14 @@ jobs:
           grep -Eq '[0-9]' "$LOG_DIR/app-process-id.txt" && PROCESS_ALIVE=1
           ACTIVITY_PRESENT=0
           grep -Fq "$APP_PACKAGE" "$LOG_DIR/activities-after-launch.txt" && ACTIVITY_PRESENT=1
-          if [[ "$PROCESS_ALIVE" != 1 && "$ACTIVITY_PRESENT" != 1 ]]; then
-            echo "::error::Winzy process/activity was not found after launch; inspect crash logcat."
-            adb -s "$EMULATOR_SERIAL" logcat -d -v threadtime -t 5000 > "$LOG_DIR/logcat-launch-failure.txt" || true
-            exit 1
+          if [[ "$LAUNCH_ACCEPTED" != 1 || ( "$PROCESS_ALIVE" != 1 && "$ACTIVITY_PRESENT" != 1 ) ]]; then
+            echo "::warning::The app did not remain active after launch. The emulator browser will still start so the app can be inspected or launched manually."
+            adb -s "$EMULATOR_SERIAL" logcat -d -v threadtime -t 8000 > "$LOG_DIR/logcat-after-app-start.txt" 2>&1 || true
+            echo "App launch state: accepted=$LAUNCH_ACCEPTED process_alive=$PROCESS_ALIVE activity_present=$ACTIVITY_PRESENT" | tee "$LOG_DIR/app-launch-status.txt"
+          else
+            echo "Application launch verified: process_alive=$PROCESS_ALIVE activity_present=$ACTIVITY_PRESENT" | tee "$LOG_DIR/app-launch-status.txt"
           fi
-          adb -s "$EMULATOR_SERIAL" exec-out screencap -p > "$LOG_DIR/winzy-after-launch.png" || true
-          echo "Winzy launch verified: process_alive=$PROCESS_ALIVE activity_present=$ACTIVITY_PRESENT"
+          adb -s "$EMULATOR_SERIAL" exec-out screencap -p > "$LOG_DIR/app-after-launch.png" 2>/dev/null || true
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
@@ -460,8 +349,10 @@ jobs:
 
           python3 - "$SRC" <<'PY'
           from pathlib import Path
-          import sys, textwrap
+          import json, os, sys, textwrap
           root = Path(sys.argv[1])
+          app_package = os.environ["APP_PACKAGE"]
+          app_activity = os.environ["APP_ACTIVITY"]
 
           def replace_once(rel, old, new):
               path = root / rel
@@ -493,7 +384,7 @@ jobs:
           )
 
           # Keep keyboard state in AppShell, but remove the floating overlay from
-          # the device canvas so it cannot cover Winzy's bottom navigation area.
+          # the device canvas so it cannot cover the target app's bottom navigation area.
           replace_once(
               'packages/serve-emu/src/ui/components/device-stream.tsx',
               '  keyboardActive?: boolean;\n',
@@ -576,16 +467,16 @@ jobs:
               '<StableControlBar onPress={onPress} onKeyboard={onKeyboard} keyboardActive={keyboardActive} />',
           )
 
-          # Pre-fill the exact Winzy package and Activity in the Apps panel.
+          # Pre-fill the package and launcher Activity detected from the selected APK.
           replace_once(
               'packages/serve-emu/src/ui/components/app-management-panel.tsx',
               '  const [packageName, setPackageName] = useState("");',
-              '  const [packageName, setPackageName] = useState("com.winzy.app");',
+              '  const [packageName, setPackageName] = useState(' + json.dumps(app_package) + ');',
           )
           replace_once(
               'packages/serve-emu/src/ui/components/app-management-panel.tsx',
               '  const [activity, setActivity] = useState("");',
-              '  const [activity, setActivity] = useState("com.winzy.app.MainActivity");',
+              '  const [activity, setActivity] = useState(' + json.dumps(app_activity) + ');',
           )
 
           # Wait for Android ActivityManager to report the explicit launch result.
@@ -817,7 +708,7 @@ jobs:
           [[ -n "$TUNNEL_URL" ]] || { echo "::error::Could not establish a healthy Cloudflare Quick Tunnel."; exit 1; }
           echo "TUNNEL_URL=$TUNNEL_URL" >> "$GITHUB_ENV"
           {
-            echo "## Winzy Android Emulator"
+            echo "## Bazaar Android Emulator"
             echo
             echo "**Status:** Online"
             echo
@@ -831,7 +722,7 @@ jobs:
             echo
             echo "**Package:** $APP_PACKAGE"
             echo
-            echo "**Activity:** $APP_ACTIVITY_INPUT"
+            echo "**Activity:** $APP_ACTIVITY"
             echo
             echo "**Device:** $EMULATOR_SERIAL"
             echo
@@ -878,9 +769,9 @@ jobs:
           timeout 30s adb -s "$EMULATOR_SERIAL" shell dumpsys activity activities > "$LOG_DIR/activity-info.txt" 2>&1
           timeout 30s adb -s "$EMULATOR_SERIAL" shell dumpsys window > "$LOG_DIR/window-info.txt" 2>&1
           timeout 30s adb -s "$EMULATOR_SERIAL" shell dumpsys input > "$LOG_DIR/input-info.txt" 2>&1
-          timeout 30s adb -s "$EMULATOR_SERIAL" shell dumpsys package "$APP_PACKAGE" > "$LOG_DIR/winzy-package.txt" 2>&1
-          timeout 30s adb -s "$EMULATOR_SERIAL" shell cmd package resolve-activity --brief "$APP_PACKAGE" > "$LOG_DIR/winzy-resolved-activity.txt" 2>&1
-          timeout 30s adb -s "$EMULATOR_SERIAL" shell pidof "$APP_PACKAGE" > "$LOG_DIR/winzy-pid.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell dumpsys package "$APP_PACKAGE" > "$LOG_DIR/target-app-package.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell cmd package resolve-activity --brief "$APP_PACKAGE" > "$LOG_DIR/target-app-resolved-activity.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell pidof "$APP_PACKAGE" > "$LOG_DIR/target-app-pid.txt" 2>&1
           timeout 30s adb -s "$EMULATOR_SERIAL" exec-out screencap -p > "$LOG_DIR/final-screen.png" 2>/dev/null
           timeout 45s adb -s "$EMULATOR_SERIAL" logcat -d -v threadtime -t 10000 > "$LOG_DIR/logcat.txt" 2>&1
           [[ -f "$RUNNER_TEMP/serve-emu-health.json" ]] && cp "$RUNNER_TEMP/serve-emu-health.json" "$LOG_DIR/serve-emu-health.json"
@@ -902,7 +793,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: winzy-android-diagnostics-${{ github.run_number }}
+          name: bazaar-android-diagnostics-${{ github.run_number }}
           path: ${{ runner.temp }}/android-logs/
           if-no-files-found: warn
           retention-days: 7
