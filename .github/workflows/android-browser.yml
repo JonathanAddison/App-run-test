@@ -12,7 +12,7 @@ on:
         default: "180"
         type: string
       app_package:
-        description: "App package name (leave empty for automatic detection)"
+        description: "Android package name (leave empty for auto-detection)"
         required: false
         default: ""
         type: string
@@ -36,16 +36,16 @@ jobs:
       AVD_NAME: Winzy_API_30
       EMULATOR_SERIAL: emulator-5554
       SERVE_EMU_PORT: "3300"
-      GATE_PORT: "3301"
       BUNDLETOOL_VERSION: "1.18.3"
 
     steps:
+
       # --------------------------------------------------
-      # 1. Repository
+      # 1. Checkout
       # --------------------------------------------------
 
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           persist-credentials: false
 
@@ -53,32 +53,39 @@ jobs:
       # 2. Validate configuration
       # --------------------------------------------------
 
-      - name: Validate inputs and access secret
+      - name: Validate inputs and secret
         shell: bash
         env:
           SERVE_EMU_TOKEN: ${{ secrets.SERVE_EMU_TOKEN }}
           SESSION_MINUTES: ${{ inputs.session_minutes }}
+          PACKAGE_INPUT: ${{ inputs.app_package }}
         run: |
           set -euo pipefail
 
           if [[ -z "${SERVE_EMU_TOKEN:-}" ]]; then
-            echo "::error::Missing repository secret SERVE_EMU_TOKEN."
+            echo "::error::Missing SERVE_EMU_TOKEN repository secret."
             exit 1
           fi
 
           if (( ${#SERVE_EMU_TOKEN} < 24 )); then
-            echo "::error::SERVE_EMU_TOKEN must contain at least 24 characters."
+            echo "::error::Token must contain at least 24 characters."
             exit 1
           fi
 
           if [[ ! "$SERVE_EMU_TOKEN" =~ ^[A-Za-z0-9._~-]+$ ]]; then
-            echo "::error::Use only letters, numbers, dot, underscore, tilde and hyphen in SERVE_EMU_TOKEN."
+            echo "::error::Token contains unsupported characters."
             exit 1
           fi
 
           if [[ ! "$SESSION_MINUTES" =~ ^[0-9]+$ ]] ||
              (( SESSION_MINUTES < 1 || SESSION_MINUTES > 330 )); then
-            echo "::error::Session duration must be between 1 and 330 minutes."
+            echo "::error::Session duration must be between 1 and 330."
+            exit 1
+          fi
+
+          if [[ -n "${PACKAGE_INPUT:-}" ]] &&
+             [[ ! "$PACKAGE_INPUT" =~ ^[A-Za-z0-9_]+([.][A-Za-z0-9_]+)+$ ]]; then
+            echo "::error::Invalid Android package name."
             exit 1
           fi
 
@@ -99,7 +106,7 @@ jobs:
             echo "KVM is available."
             ls -l /dev/kvm
           else
-            echo "::warning::KVM is unavailable. Emulator performance may be slower."
+            echo "::warning::KVM is not available. Emulator may be slower."
           fi
 
       # --------------------------------------------------
@@ -107,22 +114,13 @@ jobs:
       # --------------------------------------------------
 
       - name: Set up Java 17
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
       # --------------------------------------------------
-      # 5. Node.js for the authentication gateway
-      # --------------------------------------------------
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-
-      # --------------------------------------------------
-      # 6. Android SDK
+      # 5. Android SDK
       # --------------------------------------------------
 
       - name: Set up Android SDK
@@ -131,10 +129,36 @@ jobs:
           packages: platform-tools
           accept-android-sdk-licenses: true
 
-      - name: Install Android emulator packages
+      # --------------------------------------------------
+      # 6. Linux dependencies + Android emulator
+      # --------------------------------------------------
+
+      - name: Install Linux dependencies and Android emulator
         shell: bash
         run: |
           set -euo pipefail
+
+          echo "Installing required Linux libraries..."
+
+          sudo apt-get update
+
+          sudo apt-get install -y --no-install-recommends \
+            libpulse0 \
+            libnss3 \
+            libx11-6 \
+            libx11-xcb1 \
+            libxcb1 \
+            libxcomposite1 \
+            libxcursor1 \
+            libxi6 \
+            libxtst6 \
+            libasound2t64 \
+            libfontconfig1 \
+            libglib2.0-0t64
+
+          sudo ldconfig
+
+          echo "Installing Android SDK packages..."
 
           yes | sdkmanager --licenses >/dev/null || true
 
@@ -147,8 +171,28 @@ jobs:
           echo "$ANDROID_SDK_ROOT/emulator" >> "$GITHUB_PATH"
           echo "$ANDROID_SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
 
-          echo "Installed Android SDK packages:"
+          export PATH="$ANDROID_SDK_ROOT/emulator:$ANDROID_SDK_ROOT/platform-tools:$PATH"
+
+          echo "Installed SDK packages:"
           sdkmanager --list_installed
+
+          echo "Checking QEMU binary..."
+
+          QEMU="$ANDROID_SDK_ROOT/emulator/qemu/linux-x86_64/qemu-system-x86_64"
+
+          if [[ ! -f "$QEMU" ]]; then
+            echo "::error::QEMU binary not found."
+            exit 1
+          fi
+
+          ldd "$QEMU" | tee "$RUNNER_TEMP/qemu-dependencies.txt"
+
+          if grep -q "not found" "$RUNNER_TEMP/qemu-dependencies.txt"; then
+            echo "::error::QEMU has missing shared libraries."
+            exit 1
+          fi
+
+          echo "All QEMU shared libraries are available."
 
           echo "Java:"
           java -version
@@ -157,7 +201,9 @@ jobs:
           adb version
 
           echo "Emulator:"
-          "$ANDROID_SDK_ROOT/emulator/emulator" -version
+          emulator -version
+
+          echo "Android SDK installation successful."
 
       # --------------------------------------------------
       # 7. Create AVD
@@ -174,7 +220,7 @@ jobs:
             --package "system-images;android-30;google_apis;x86_64" \
             --device "pixel_2"
 
-          echo "Created AVD:"
+          echo "AVD created:"
           avdmanager list avd
 
       # --------------------------------------------------
@@ -214,7 +260,7 @@ jobs:
             exit 1
           fi
 
-          echo "Waiting for Android boot completion..."
+          echo "Waiting for Android boot..."
 
           BOOT_OK=0
 
@@ -246,20 +292,24 @@ jobs:
           adb -s "$EMULATOR_SERIAL" shell settings put global transition_animation_scale 0
           adb -s "$EMULATOR_SERIAL" shell settings put global animator_duration_scale 0
 
-          echo "Android is ready."
+          echo "Android boot completed."
+
           adb devices -l
 
           echo "Android version:"
           adb -s "$EMULATOR_SERIAL" shell getprop ro.build.version.release
 
-          echo "SDK level:"
+          echo "Android SDK:"
           adb -s "$EMULATOR_SERIAL" shell getprop ro.build.version.sdk
 
+          echo "Supported ABIs:"
+          adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abilist
+
       # --------------------------------------------------
-      # 9. Verify ARM32 support
+      # 9. Inspect emulator ABI
       # --------------------------------------------------
 
-      - name: Verify 32-bit ARM compatibility
+      - name: Inspect Android ABI compatibility
         shell: bash
         run: |
           set -euo pipefail
@@ -274,7 +324,7 @@ jobs:
               tr -d '\r'
           )"
 
-          echo "All supported ABIs: $ABI_LIST"
+          echo "All ABIs: $ABI_LIST"
           echo "32-bit ABIs: $ABI32_LIST"
 
           if [[ "$ABI_LIST" != *"armeabi-v7a"* &&
@@ -282,12 +332,11 @@ jobs:
                 "$ABI32_LIST" != *"armeabi-v7a"* &&
                 "$ABI32_LIST" != *"armeabi"* ]]; then
 
-            echo "::error::This emulator does not advertise 32-bit ARM support."
-            echo "::error::The ARM32 application may not install or run on this image."
-            exit 1
+            echo "::warning::The emulator does not advertise an ARM32 ABI."
+            echo "::warning::The APK installation will determine whether its native libraries are compatible."
+          else
+            echo "ARM32 ABI is advertised."
           fi
-
-          echo "A 32-bit ARM ABI is available."
 
       # --------------------------------------------------
       # 10. Locate APK Set
@@ -303,15 +352,18 @@ jobs:
 
           if [[ ! -f "$APK_SET" ]]; then
             echo "::error::Winzy_1.2.2.apks was not found in repository root."
+
             echo "Repository files:"
-            find "$GITHUB_WORKSPACE" -maxdepth 3 -type f | sort | head -200
+            find "$GITHUB_WORKSPACE" -maxdepth 3 -type f |
+              sort | head -200
+
             exit 1
           fi
 
-          echo "APK Set:"
+          echo "APK Set found:"
           ls -lh "$APK_SET"
 
-          echo "Checking archive..."
+          echo "Checking archive integrity..."
           unzip -tq "$APK_SET"
 
           echo "apk_path=$APK_SET" >> "$GITHUB_OUTPUT"
@@ -327,7 +379,9 @@ jobs:
 
           BUNDLETOOL="$RUNNER_TEMP/bundletool.jar"
 
-          curl --fail --location --retry 4 --retry-all-errors \
+          curl --fail --location \
+            --retry 4 \
+            --retry-all-errors \
             "https://github.com/google/bundletool/releases/download/${BUNDLETOOL_VERSION}/bundletool-all-${BUNDLETOOL_VERSION}.jar" \
             --output "$BUNDLETOOL"
 
@@ -372,7 +426,7 @@ jobs:
             tr -d '\r' |
             sort > "$RUNNER_TEMP/packages-before.txt"
 
-          echo "Installing APK Set..."
+          echo "Installing APK Set with bundletool..."
 
           java -jar "$BUNDLETOOL" install-apks \
             --apks="$APK_PATH" \
@@ -389,7 +443,7 @@ jobs:
             "$RUNNER_TEMP/packages-after.txt" \
             > "$RUNNER_TEMP/new-packages.txt"
 
-          echo "Newly installed packages:"
+          echo "New packages:"
           cat "$RUNNER_TEMP/new-packages.txt" || true
 
           PACKAGE="${PACKAGE_INPUT:-}"
@@ -402,7 +456,7 @@ jobs:
 
             if (( ${#NEW_PACKAGES[@]} != 1 )); then
               echo "::error::Automatic package detection was not unique."
-              echo "::error::Enter the exact package name in the app_package workflow input."
+              echo "::error::Enter the exact package name in app_package."
               exit 1
             fi
 
@@ -410,7 +464,7 @@ jobs:
           fi
 
           if [[ ! "$PACKAGE" =~ ^[A-Za-z0-9_]+([.][A-Za-z0-9_]+)+$ ]]; then
-            echo "::error::Invalid Android package name."
+            echo "::error::Invalid package name."
             exit 1
           fi
 
@@ -424,7 +478,8 @@ jobs:
             exit 1
           fi
 
-          echo "Detected package: $PACKAGE"
+          echo "Installed package: $PACKAGE"
+
           echo "APP_PACKAGE=$PACKAGE" >> "$GITHUB_ENV"
           echo "package=$PACKAGE" >> "$GITHUB_OUTPUT"
 
@@ -455,7 +510,7 @@ jobs:
           echo "$LAUNCH_OUTPUT"
 
           if echo "$LAUNCH_OUTPUT" | grep -qi "No activities found"; then
-            echo "::error::No launcher activity was found for $APP_PACKAGE."
+            echo "::error::No launcher activity found."
             exit 1
           fi
 
@@ -467,27 +522,33 @@ jobs:
             tail -10 || true
 
       # --------------------------------------------------
-      # 15. Install Bun
+      # 15. Set up Bun
       # --------------------------------------------------
 
       - name: Set up Bun
-        uses: oven-sh/setup-bun@v2.2.0
+        uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: "1.3.13"
 
       # --------------------------------------------------
-      # 16. Start serve-emu
+      # 16. Start authenticated serve-emu
       # --------------------------------------------------
 
       - name: Start serve-emu
         shell: bash
+        env:
+          SERVE_EMU_TOKEN: ${{ secrets.SERVE_EMU_TOKEN }}
         run: |
           set -euo pipefail
 
           mkdir -p "$RUNNER_TEMP/android-logs"
 
-          nohup bunx --yes serve-emu@latest \
+          echo "Starting serve-emu..."
+
+          setsid bunx --yes serve-emu@latest \
+            --host 0.0.0.0 \
             --port "$SERVE_EMU_PORT" \
+            --token "$SERVE_EMU_TOKEN" \
             --serial "$EMULATOR_SERIAL" \
             --max-fps 30 \
             --bit-rate 4000000 \
@@ -501,20 +562,17 @@ jobs:
           READY=0
 
           for i in $(seq 1 120); do
-            HTTP_STATUS="$(
-              curl --silent --output /dev/null \
-                --write-out '%{http_code}' \
-                "http://127.0.0.1:${SERVE_EMU_PORT}/" \
-                2>/dev/null || true
-            )"
+            if curl --silent --fail \
+              -H "Authorization: Bearer $SERVE_EMU_TOKEN" \
+              "http://127.0.0.1:${SERVE_EMU_PORT}/health" \
+              >/dev/null; then
 
-            if [[ "$HTTP_STATUS" =~ ^[23][0-9][0-9]$ ]]; then
               READY=1
               break
             fi
 
             if ! kill -0 "$(cat "$RUNNER_TEMP/serve-emu.pid")" 2>/dev/null; then
-              echo "::error::serve-emu exited unexpectedly."
+              echo "::error::serve-emu process exited."
               break
             fi
 
@@ -523,367 +581,19 @@ jobs:
 
           if [[ "$READY" != "1" ]]; then
             echo "::error::serve-emu did not become ready."
-            tail -n 150 "$RUNNER_TEMP/android-logs/serve-emu.log" || true
+
+            sed -E \
+              's/(token=)[^ &]+/\1[REDACTED]/g' \
+              "$RUNNER_TEMP/android-logs/serve-emu.log" |
+              tail -150 || true
+
             exit 1
           fi
 
           echo "serve-emu is ready."
 
       # --------------------------------------------------
-      # 17. Create password-protected browser gateway
-      # --------------------------------------------------
-
-      - name: Install browser authentication gateway
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          AUTH_DIR="$RUNNER_TEMP/auth-gateway"
-          mkdir -p "$AUTH_DIR"
-
-          npm install \
-            --prefix "$AUTH_DIR" \
-            --no-audit \
-            --no-fund \
-            --save-exact \
-            http-proxy@1.18.1
-
-          cat > "$AUTH_DIR/server.cjs" <<'JS'
-          "use strict";
-
-          const http = require("node:http");
-          const crypto = require("node:crypto");
-          const httpProxy = require("http-proxy");
-
-          const PORT = Number(process.env.GATE_PORT || 3301);
-          const TARGET = "http://127.0.0.1:3300";
-          const SECRET = process.env.SERVE_EMU_TOKEN || "";
-          const SESSION_SECONDS = Math.max(
-            60,
-            Number(process.env.SESSION_MINUTES || 180) * 60
-          );
-
-          const COOKIE_NAME = "winzy_browser_session";
-
-          if (SECRET.length < 24) {
-            throw new Error("Browser access secret is missing or too short.");
-          }
-
-          function safeEqual(a, b) {
-            const left = Buffer.from(String(a));
-            const right = Buffer.from(String(b));
-
-            return (
-              left.length === right.length &&
-              crypto.timingSafeEqual(left, right)
-            );
-          }
-
-          const sessionValue = crypto
-            .createHmac("sha256", SECRET)
-            .update("winzy-browser-session-v1")
-            .digest("hex");
-
-          function getCookie(req, name) {
-            const raw = req.headers.cookie || "";
-
-            for (const part of raw.split(";")) {
-              const item = part.trim();
-              const separator = item.indexOf("=");
-
-              if (separator < 0) continue;
-
-              const key = item.slice(0, separator);
-              const value = item.slice(separator + 1);
-
-              if (key === name) return value;
-            }
-
-            return "";
-          }
-
-          function isAuthenticated(req) {
-            return safeEqual(
-              getCookie(req, COOKIE_NAME),
-              sessionValue
-            );
-          }
-
-          function loginPage(message = "") {
-            const error = message
-              ? `<p class="error">${message}</p>`
-              : "";
-
-            return `<!doctype html>
-          <html lang="en">
-          <head>
-            <meta charset="utf-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1">
-            <title>Winzy Android Emulator</title>
-            <style>
-              * { box-sizing: border-box; }
-              body {
-                margin: 0;
-                min-height: 100vh;
-                display: grid;
-                place-items: center;
-                padding: 22px;
-                background: #101522;
-                color: #eef2ff;
-                font-family: system-ui, sans-serif;
-              }
-              main {
-                width: min(100%, 410px);
-                padding: 30px;
-                border: 1px solid #303b51;
-                border-radius: 20px;
-                background: #192235;
-                box-shadow: 0 20px 70px #0006;
-              }
-              h1 { margin: 0 0 10px; font-size: 25px; }
-              p { color: #b8c4d9; line-height: 1.5; }
-              input {
-                width: 100%;
-                padding: 14px;
-                margin: 12px 0;
-                color: white;
-                background: #101522;
-                border: 1px solid #43516c;
-                border-radius: 10px;
-                font-size: 16px;
-              }
-              button {
-                width: 100%;
-                padding: 14px;
-                border: 0;
-                border-radius: 10px;
-                background: #477cf5;
-                color: white;
-                font-weight: 700;
-                font-size: 16px;
-                cursor: pointer;
-              }
-              .error { color: #ff9a9a; }
-              .hint { font-size: 13px; }
-            </style>
-          </head>
-          <body>
-            <main>
-              <h1>Winzy Android Emulator</h1>
-              <p>Enter your browser access password to connect.</p>
-              ${error}
-              <form method="post" action="/_login">
-                <input
-                  type="password"
-                  name="token"
-                  placeholder="Access password"
-                  autocomplete="current-password"
-                  required
-                  autofocus
-                >
-                <button type="submit">Connect</button>
-              </form>
-              <p class="hint">Your session is protected by an HTTP-only cookie.</p>
-            </main>
-          </body>
-          </html>`;
-          }
-
-          function sendLoginPage(res, status = 200, message = "") {
-            res.writeHead(status, {
-              "Content-Type": "text/html; charset=utf-8",
-              "Cache-Control": "no-store",
-              "Referrer-Policy": "no-referrer",
-              "X-Content-Type-Options": "nosniff",
-              "X-Frame-Options": "DENY",
-              "Content-Security-Policy":
-                "default-src 'none'; style-src 'unsafe-inline'; " +
-                "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
-            });
-
-            res.end(loginPage(message));
-          }
-
-          const proxy = httpProxy.createProxyServer({
-            target: TARGET,
-            ws: true,
-            changeOrigin: true,
-            xfwd: true
-          });
-
-          proxy.on("error", (error, req, res) => {
-            console.error("Upstream proxy error:", error.message);
-
-            if (
-              res &&
-              typeof res.writeHead === "function" &&
-              !res.headersSent
-            ) {
-              res.writeHead(502, {
-                "Content-Type": "text/plain",
-                "Cache-Control": "no-store"
-              });
-              res.end("Android emulator service is unavailable.");
-            } else if (res && typeof res.destroy === "function") {
-              res.destroy();
-            }
-          });
-
-          const server = http.createServer((req, res) => {
-            if (
-              req.method === "GET" &&
-              req.url === "/_gate_health"
-            ) {
-              res.writeHead(204, { "Cache-Control": "no-store" });
-              return res.end();
-            }
-
-            if (
-              req.method === "GET" &&
-              (req.url === "/" || req.url.startsWith("/?"))
-            ) {
-              if (!isAuthenticated(req)) {
-                return sendLoginPage(res);
-              }
-            }
-
-            if (
-              req.method === "POST" &&
-              req.url === "/_login"
-            ) {
-              let body = "";
-              let tooLarge = false;
-
-              req.on("data", chunk => {
-                if (tooLarge) return;
-
-                body += chunk.toString("utf8");
-
-                if (body.length > 4096) {
-                  tooLarge = true;
-                  res.writeHead(413, {
-                    "Cache-Control": "no-store"
-                  });
-                  res.end("Request too large.");
-                  req.destroy();
-                }
-              });
-
-              req.on("end", () => {
-                if (tooLarge) return;
-
-                const form = new URLSearchParams(body);
-                const submitted = form.get("token") || "";
-
-                if (!safeEqual(submitted, SECRET)) {
-                  return sendLoginPage(
-                    res,
-                    401,
-                    "Incorrect access password."
-                  );
-                }
-
-                res.writeHead(303, {
-                  "Location": "/",
-                  "Set-Cookie":
-                    `${COOKIE_NAME}=${sessionValue}; ` +
-                    `Path=/; Max-Age=${SESSION_SECONDS}; ` +
-                    "HttpOnly; Secure; SameSite=Strict",
-                  "Cache-Control": "no-store",
-                  "Referrer-Policy": "no-referrer"
-                });
-
-                res.end();
-              });
-
-              return;
-            }
-
-            if (!isAuthenticated(req)) {
-              res.writeHead(401, {
-                "Content-Type": "text/plain",
-                "Cache-Control": "no-store"
-              });
-              return res.end("Authentication required.");
-            }
-
-            proxy.web(req, res);
-          });
-
-          server.on("upgrade", (req, socket, head) => {
-            if (!isAuthenticated(req)) {
-              socket.write(
-                "HTTP/1.1 401 Unauthorized\r\n" +
-                "Connection: close\r\n" +
-                "Content-Length: 0\r\n\r\n"
-              );
-
-              socket.destroy();
-              return;
-            }
-
-            proxy.ws(req, socket, head);
-          });
-
-          server.requestTimeout = 0;
-          server.headersTimeout = 60000;
-
-          server.listen(PORT, "127.0.0.1", () => {
-            console.log(`Authentication gateway listening on 127.0.0.1:${PORT}`);
-            console.log(`Proxy target: ${TARGET}`);
-            console.log("Browser authentication is enabled.");
-          });
-          JS
-
-          echo "Authentication gateway installed."
-
-      # --------------------------------------------------
-      # 18. Start authentication gateway
-      # --------------------------------------------------
-
-      - name: Start browser authentication gateway
-        shell: bash
-        env:
-          SERVE_EMU_TOKEN: ${{ secrets.SERVE_EMU_TOKEN }}
-          SESSION_MINUTES: ${{ inputs.session_minutes }}
-        run: |
-          set -euo pipefail
-
-          mkdir -p "$RUNNER_TEMP/android-logs"
-
-          setsid node "$RUNNER_TEMP/auth-gateway/server.cjs" \
-            > "$RUNNER_TEMP/android-logs/auth-gateway.log" 2>&1 &
-
-          echo $! > "$RUNNER_TEMP/auth-gateway.pid"
-
-          READY=0
-
-          for i in $(seq 1 60); do
-            if curl --silent --fail \
-              "http://127.0.0.1:${GATE_PORT}/_gate_health" \
-              >/dev/null; then
-              READY=1
-              break
-            fi
-
-            if ! kill -0 "$(cat "$RUNNER_TEMP/auth-gateway.pid")" 2>/dev/null; then
-              echo "::error::Authentication gateway exited."
-              break
-            fi
-
-            sleep 2
-          done
-
-          if [[ "$READY" != "1" ]]; then
-            echo "::error::Authentication gateway did not become ready."
-            cat "$RUNNER_TEMP/android-logs/auth-gateway.log" || true
-            exit 1
-          fi
-
-          echo "Password-protected gateway is ready."
-
-      # --------------------------------------------------
-      # 19. Install Cloudflare Tunnel
+      # 17. Install Cloudflare Tunnel
       # --------------------------------------------------
 
       - name: Install Cloudflare Tunnel
@@ -891,7 +601,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          curl --fail --location --retry 4 --retry-all-errors \
+          curl --fail --location \
+            --retry 4 \
+            --retry-all-errors \
             https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
             --output "$RUNNER_TEMP/cloudflared"
 
@@ -900,7 +612,7 @@ jobs:
           "$RUNNER_TEMP/cloudflared" --version
 
       # --------------------------------------------------
-      # 20. Start Cloudflare Quick Tunnel
+      # 18. Start Cloudflare Quick Tunnel
       # --------------------------------------------------
 
       - name: Start Cloudflare Quick Tunnel
@@ -914,11 +626,11 @@ jobs:
           TUNNEL_URL=""
 
           for attempt in 1 2 3; do
-            echo "Starting Quick Tunnel attempt $attempt..."
+            echo "Starting Cloudflare Quick Tunnel attempt $attempt..."
 
             setsid "$RUNNER_TEMP/cloudflared" tunnel \
               --no-autoupdate \
-              --url "http://127.0.0.1:${GATE_PORT}" \
+              --url "http://127.0.0.1:${SERVE_EMU_PORT}" \
               > "$RUNNER_TEMP/android-logs/cloudflared.log" 2>&1 &
 
             TUNNEL_PID=$!
@@ -949,7 +661,8 @@ jobs:
             kill -- "-$TUNNEL_PID" 2>/dev/null ||
               kill "$TUNNEL_PID" 2>/dev/null || true
 
-            echo "Quick Tunnel attempt $attempt failed."
+            echo "Tunnel attempt $attempt failed."
+
             tail -n 60 "$RUNNER_TEMP/android-logs/cloudflared.log" || true
 
             if (( attempt < 3 )); then
@@ -958,11 +671,12 @@ jobs:
           done
 
           if [[ -z "$TUNNEL_URL" ]]; then
-            echo "::error::Could not create Cloudflare Quick Tunnel."
+            echo "::error::Cloudflare Quick Tunnel could not be created."
             exit 1
           fi
 
           echo "Tunnel created successfully."
+
           echo "tunnel_url=$TUNNEL_URL" >> "$GITHUB_OUTPUT"
 
           {
@@ -970,33 +684,38 @@ jobs:
             echo ""
             echo "[Open Android Emulator]($TUNNEL_URL)"
             echo ""
-            echo "The page will ask for your access password."
+            echo "### Login"
             echo ""
-            echo "Use the value of the GitHub secret \`SERVE_EMU_TOKEN\`."
+            echo "Open the link and append this query parameter:"
             echo ""
-            echo "App package: \`$APP_PACKAGE\`"
+            echo "\`?token=YOUR_SERVE_EMU_TOKEN\`"
             echo ""
-            echo "Session duration: ${{ inputs.session_minutes }} minutes"
+            echo "Use the value of your GitHub repository secret SERVE_EMU_TOKEN."
             echo ""
-            echo "Keep this GitHub Actions workflow running while using the emulator."
+            echo "Package: \`$APP_PACKAGE\`"
+            echo ""
+            echo "Session: ${{ inputs.session_minutes }} minutes"
+            echo ""
+            echo "Keep this workflow running while using the emulator."
           } >> "$GITHUB_STEP_SUMMARY"
 
       # --------------------------------------------------
-      # 21. Keep session alive
+      # 19. Keep session alive
       # --------------------------------------------------
 
       - name: Keep emulator session alive
         shell: bash
         env:
           SESSION_MINUTES: ${{ inputs.session_minutes }}
+          SERVE_EMU_TOKEN: ${{ secrets.SERVE_EMU_TOKEN }}
         run: |
           set -euo pipefail
 
           TOTAL_SECONDS=$(( SESSION_MINUTES * 60 ))
 
-          echo "Emulator is ready."
+          echo "Android emulator is online."
           echo "Package: $APP_PACKAGE"
-          echo "Session duration: $SESSION_MINUTES minutes"
+          echo "Duration: $SESSION_MINUTES minutes"
 
           for (( elapsed=0; elapsed<TOTAL_SECONDS; elapsed+=15 )); do
 
@@ -1006,16 +725,11 @@ jobs:
             fi
 
             if ! curl --silent --fail \
-              "http://127.0.0.1:${GATE_PORT}/_gate_health" \
+              -H "Authorization: Bearer $SERVE_EMU_TOKEN" \
+              "http://127.0.0.1:${SERVE_EMU_PORT}/health" \
               >/dev/null; then
-              echo "::error::Authentication gateway health check failed."
-              exit 1
-            fi
 
-            if ! curl --silent --fail \
-              "http://127.0.0.1:${SERVE_EMU_PORT}/" \
-              >/dev/null; then
-              echo "::error::serve-emu is unavailable."
+              echo "::error::serve-emu health check failed."
               exit 1
             fi
 
@@ -1025,9 +739,9 @@ jobs:
               exit 1
             fi
 
-            if [[ -f "$RUNNER_TEMP/auth-gateway.pid" ]] &&
-               ! kill -0 "$(cat "$RUNNER_TEMP/auth-gateway.pid")" 2>/dev/null; then
-              echo "::error::Authentication gateway stopped."
+            if [[ -f "$RUNNER_TEMP/serve-emu.pid" ]] &&
+               ! kill -0 "$(cat "$RUNNER_TEMP/serve-emu.pid")" 2>/dev/null; then
+              echo "::error::serve-emu stopped."
               exit 1
             fi
 
@@ -1037,7 +751,7 @@ jobs:
           echo "Requested session duration completed."
 
       # --------------------------------------------------
-      # 22. Collect diagnostics
+      # 20. Collect diagnostics
       # --------------------------------------------------
 
       - name: Collect diagnostics
@@ -1089,15 +803,15 @@ jobs:
           PY
           fi
 
-          echo "Diagnostics collection finished."
+          echo "Diagnostics collected."
 
       # --------------------------------------------------
-      # 23. Upload logs
+      # 21. Upload diagnostics
       # --------------------------------------------------
 
       - name: Upload diagnostics
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: winzy-android-diagnostics
           path: ${{ runner.temp }}/android-logs/
@@ -1105,7 +819,7 @@ jobs:
           retention-days: 5
 
       # --------------------------------------------------
-      # 24. Stop all processes
+      # 22. Cleanup
       # --------------------------------------------------
 
       - name: Stop background processes
@@ -1128,9 +842,9 @@ jobs:
           }
 
           stop_group cloudflared
-          stop_group auth-gateway
           stop_group serve-emu
 
-          adb -s "$EMULATOR_SERIAL" emu kill 2>/dev/null || true
+          timeout 8s adb -s "$EMULATOR_SERIAL" emu kill \
+            2>/dev/null || true
 
           echo "Cleanup completed."
