@@ -5,12 +5,12 @@ on:
   workflow_dispatch:
     inputs:
       session_minutes:
-        description: "How long to keep the Android session alive (1-330 minutes)"
+        description: "Session duration in minutes (1-330)"
         required: true
-        default: "180"
+        default: "60"
         type: string
       app_package:
-        description: "Optional package name (leave empty for automatic detection)"
+        description: "Optional Android package name (auto-detect if empty)"
         required: false
         default: ""
         type: string
@@ -24,15 +24,16 @@ concurrency:
 
 jobs:
   android-browser:
-    name: Start Android and Browser Control
+    name: Start Android Emulator and Browser Control
     runs-on: ubuntu-24.04
     timeout-minutes: 350
 
     env:
       ANDROID_API: "30"
+      ANDROID_TARGET: "google_apis"
       ANDROID_ABI: "x86_64"
-      DEVICE_ID: "emulator-5554"
       AVD_NAME: "Winzy_API30"
+      DEVICE_ID: "emulator-5554"
       EMULATOR_PORT: "5554"
       SERVE_PORT: "3300"
       SESSION_MINUTES: ${{ inputs.session_minutes }}
@@ -40,28 +41,34 @@ jobs:
       BUNDLETOOL_VERSION: "1.18.3"
 
     steps:
+      # --------------------------------------------------
+      # 1. Repository and input validation
+      # --------------------------------------------------
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Validate inputs and protect access
+      - name: Validate inputs and secret
         shell: bash
         env:
           SERVE_EMU_TOKEN: ${{ secrets.SERVE_EMU_TOKEN }}
         run: |
           set -euo pipefail
 
+          mkdir -p diagnostics
+
           if [[ ! "$SESSION_MINUTES" =~ ^[0-9]+$ ]]; then
-            echo "::error::session_minutes must be a number."
+            echo "::error::Session duration must be numeric."
             exit 1
           fi
 
           if (( SESSION_MINUTES < 1 || SESSION_MINUTES > 330 )); then
-            echo "::error::session_minutes must be between 1 and 330."
+            echo "::error::Session duration must be between 1 and 330 minutes."
             exit 1
           fi
 
           if [[ -z "${SERVE_EMU_TOKEN:-}" ]]; then
-            echo "::error::Create the SERVE_EMU_TOKEN repository secret first."
+            echo "::error::Missing SERVE_EMU_TOKEN repository secret."
             exit 1
           fi
 
@@ -76,7 +83,21 @@ jobs:
           fi
 
           echo "::add-mask::$SERVE_EMU_TOKEN"
-          echo "Input validation passed."
+
+          echo "Input validation completed."
+
+          echo "Runner architecture:"
+          uname -m
+
+          echo "Runner memory:"
+          free -h
+
+          echo "Runner disk:"
+          df -h /
+
+      # --------------------------------------------------
+      # 2. KVM
+      # --------------------------------------------------
 
       - name: Enable KVM
         shell: bash
@@ -84,36 +105,57 @@ jobs:
           set -euo pipefail
 
           if [[ ! -e /dev/kvm ]]; then
-            echo "::error::KVM is not available on this runner."
+            echo "::error::KVM device is unavailable."
             exit 1
           fi
 
           sudo chmod 666 /dev/kvm
+
           ls -l /dev/kvm
 
-      - name: Set up Java
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            echo "::error::KVM permissions are insufficient."
+            exit 1
+          fi
+
+          echo "KVM is available."
+
+      # --------------------------------------------------
+      # 3. Java and Android SDK
+      # --------------------------------------------------
+
+      - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
 
-      - name: Install Android 11 emulator image
+      - name: Install Android emulator and system image
         shell: bash
         run: |
           set -euo pipefail
 
-          yes | sdkmanager --licenses >/dev/null
+          echo "Installing Android SDK packages..."
 
           sdkmanager --install \
             "platform-tools" \
             "emulator" \
-            "cmdline-tools;latest" \
-            "system-images;android-${ANDROID_API};google_apis;${ANDROID_ABI}"
+            "platforms;android-${ANDROID_API}" \
+            "system-images;android-${ANDROID_API};${ANDROID_TARGET};${ANDROID_ABI}"
 
-          echo "Android SDK packages installed."
+          echo "Installed SDK packages:"
+          sdkmanager --list_installed
+
+      # --------------------------------------------------
+      # 4. Create AVD
+      # --------------------------------------------------
 
       - name: Create Android Virtual Device
         shell: bash
@@ -122,11 +164,16 @@ jobs:
 
           echo "no" | avdmanager create avd \
             --name "$AVD_NAME" \
-            --package "system-images;android-${ANDROID_API};google_apis;${ANDROID_ABI}" \
+            --package "system-images;android-${ANDROID_API};${ANDROID_TARGET};${ANDROID_ABI}" \
             --device "pixel_2" \
             --force
 
-          echo "AVD created: $AVD_NAME"
+          echo "AVD configuration:"
+          cat "$HOME/.android/avd/${AVD_NAME}.avd/config.ini"
+
+      # --------------------------------------------------
+      # 5. Start emulator
+      # --------------------------------------------------
 
       - name: Boot Android emulator
         shell: bash
@@ -144,36 +191,46 @@ jobs:
             -no-snapshot \
             -wipe-data \
             -gpu swiftshader_indirect \
-            -memory 4096 \
+            -memory 3072 \
             -cores 2 \
             -camera-back none \
             -camera-front none \
             -no-metrics \
             > diagnostics/emulator.log 2>&1 &
 
-          echo $! > diagnostics/emulator.pid
+          EMULATOR_PID=$!
+          echo "$EMULATOR_PID" > diagnostics/emulator.pid
 
           adb start-server
           adb wait-for-device
 
-          echo "Waiting for Android boot completion..."
+          echo "Waiting for Android boot..."
 
-          booted=false
+          BOOTED=false
 
           for attempt in $(seq 1 240); do
-            state="$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+            BOOT_STATE="$(
+              adb shell getprop sys.boot_completed 2>/dev/null \
+                | tr -d '\r' || true
+            )"
 
-            if [[ "$state" == "1" ]]; then
-              booted=true
+            if [[ "$BOOT_STATE" == "1" ]]; then
+              BOOTED=true
               break
+            fi
+
+            if ! kill -0 "$EMULATOR_PID" 2>/dev/null; then
+              echo "::error::Android emulator process exited."
+              tail -n 120 diagnostics/emulator.log || true
+              exit 1
             fi
 
             sleep 2
           done
 
-          if [[ "$booted" != "true" ]]; then
-            echo "::error::Android emulator did not finish booting."
-            tail -n 100 diagnostics/emulator.log || true
+          if [[ "$BOOTED" != "true" ]]; then
+            echo "::error::Android boot timed out."
+            tail -n 150 diagnostics/emulator.log || true
             exit 1
           fi
 
@@ -185,27 +242,38 @@ jobs:
           adb shell wm density 320
 
           echo "Android boot completed."
+
           adb shell getprop ro.build.version.release
           adb shell getprop ro.build.version.sdk
 
-      - name: Check ARM compatibility and inspect APKS
+          adb shell getprop ro.product.cpu.abilist \
+            | tr -d '\r' \
+            | tee diagnostics/emulator-abis.txt
+
+      # --------------------------------------------------
+      # 6. Check ARM32 support and find APKS
+      # --------------------------------------------------
+
+      - name: Check ARM32 compatibility and locate APKS
         shell: bash
         run: |
           set -euo pipefail
 
-          mkdir -p diagnostics
+          ABI_LIST="$(
+            adb shell getprop ro.product.cpu.abilist \
+              | tr -d '\r'
+          )"
 
-          echo "=== Emulator ABI list ==="
-
-          ABI_LIST="$(adb shell getprop ro.product.cpu.abilist | tr -d '\r')"
           echo "$ABI_LIST" | tee diagnostics/emulator-abis.txt
 
-          if [[ ! ",$ABI_LIST," =~ ,armeabi-v7a, ]] &&
-             [[ ! ",$ABI_LIST," =~ ,armeabi, ]]; then
-            echo "::error::This emulator does not advertise ARM32 compatibility."
-            echo "Available ABI list: $ABI_LIST"
+          if [[ ",$ABI_LIST," != *",armeabi-v7a,"* ]] &&
+             [[ ",$ABI_LIST," != *",armeabi,"* ]]; then
+            echo "::error::The emulator does not advertise ARM32 ABI support."
+            echo "ABI list: $ABI_LIST"
             exit 1
           fi
+
+          echo "ARM32 ABI is advertised by the emulator."
 
           mapfile -t APKS_FILES < <(
             find "$GITHUB_WORKSPACE" \
@@ -216,39 +284,61 @@ jobs:
           )
 
           if (( ${#APKS_FILES[@]} == 0 )); then
-            echo "::error::No .apks file found in the repository root."
+            echo "::error::No .apks file found in repository root."
             exit 1
           fi
 
           if (( ${#APKS_FILES[@]} > 1 )); then
-            echo "::error::More than one .apks file found. Keep only the intended file in the repository root."
+            echo "::error::Multiple .apks files found in repository root."
             printf '%s\n' "${APKS_FILES[@]}"
             exit 1
           fi
 
           APKS_FILE="${APKS_FILES[0]}"
+
           echo "APKS_FILE=$APKS_FILE" >> "$GITHUB_ENV"
 
-          echo "Selected archive: $APKS_FILE"
+          echo "Selected archive: $(basename "$APKS_FILE")"
 
-          unzip -t "$APKS_FILE" | tail -n 3
+          unzip -t "$APKS_FILE" \
+            | tee diagnostics/apks-validation.txt \
+            | tail -n 5
 
-          echo "=== Archive entries ==="
-          unzip -l "$APKS_FILE" | head -n 50 \
-            | tee diagnostics/apks-contents.txt
+          unzip -l "$APKS_FILE" \
+            > diagnostics/apks-contents.txt
+
+          echo "Archive contents saved to diagnostics."
+
+      # --------------------------------------------------
+      # 7. Bundletool
+      # --------------------------------------------------
 
       - name: Download Bundletool
         shell: bash
         run: |
           set -euo pipefail
 
-          curl -fL --retry 3 --retry-delay 2 \
-            "https://github.com/google/bundletool/releases/download/${BUNDLETOOL_VERSION}/bundletool-all-${BUNDLETOOL_VERSION}.jar" \
+          BUNDLETOOL_URL="https://github.com/google/bundletool/releases/download/${BUNDLETOOL_VERSION}/bundletool-all-${BUNDLETOOL_VERSION}.jar"
+
+          curl -fL \
+            --retry 4 \
+            --retry-delay 3 \
+            --retry-all-errors \
+            "$BUNDLETOOL_URL" \
             -o bundletool.jar
 
-          java -jar bundletool.jar version
+          test -s bundletool.jar
 
-      - name: Install APK Set
+          java -jar bundletool.jar help \
+            > diagnostics/bundletool-help.txt
+
+          echo "Bundletool downloaded successfully."
+
+      # --------------------------------------------------
+      # 8. Device spec and APK installation
+      # --------------------------------------------------
+
+      - name: Inspect device and install APK Set
         shell: bash
         run: |
           set -euo pipefail
@@ -256,6 +346,7 @@ jobs:
           mkdir -p diagnostics
 
           adb shell pm list packages -3 \
+            | tr -d '\r' \
             | sed 's/^package://' \
             | sort \
             > diagnostics/packages-before.txt
@@ -269,12 +360,15 @@ jobs:
 
           echo "=== Installing APK Set ==="
 
+          set -o pipefail
+
           java -jar bundletool.jar install-apks \
             --apks="$APKS_FILE" \
             --device-id="$DEVICE_ID" \
             2>&1 | tee diagnostics/install.log
 
           adb shell pm list packages -3 \
+            | tr -d '\r' \
             | sed 's/^package://' \
             | sort \
             > diagnostics/packages-after.txt
@@ -293,57 +387,93 @@ jobs:
             mapfile -t NEW_PACKAGES < diagnostics/new-packages.txt
 
             if (( ${#NEW_PACKAGES[@]} != 1 )); then
-              echo "::error::Could not identify exactly one newly installed application."
-              echo "Set the app_package input manually and run again."
+              echo "::error::Could not identify exactly one newly installed package."
+              echo "Set app_package in workflow inputs and run again."
               exit 1
             fi
 
             PACKAGE_NAME="${NEW_PACKAGES[0]}"
           fi
 
-          if ! adb shell pm path "$PACKAGE_NAME" | grep -q '^package:'; then
+          PACKAGE_PATH="$(
+            adb shell pm path "$PACKAGE_NAME" 2>/dev/null \
+              | tr -d '\r' || true
+          )"
+
+          if [[ "$PACKAGE_PATH" != package:* ]]; then
             echo "::error::Package $PACKAGE_NAME is not installed."
             exit 1
           fi
 
           echo "APP_PACKAGE=$PACKAGE_NAME" >> "$GITHUB_ENV"
 
-          echo "Installed package: $PACKAGE_NAME"
+          echo "Installed application: $PACKAGE_NAME"
+
+          adb shell dumpsys package "$PACKAGE_NAME" \
+            > diagnostics/installed-package.txt
+
+      # --------------------------------------------------
+      # 9. Launch application
+      # --------------------------------------------------
 
       - name: Launch Winzy
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "Launching $APP_PACKAGE..."
+          echo "Resolving launcher activity for $APP_PACKAGE..."
 
-          if ! adb shell monkey \
-            -p "$APP_PACKAGE" \
-            -c android.intent.category.LAUNCHER \
-            1; then
-
-            echo "Monkey launch failed; trying Android activity resolver."
-
-            adb shell am start \
-              -a android.intent.action.MAIN \
+          COMPONENT="$(
+            adb shell cmd package resolve-activity \
+              --brief \
               -c android.intent.category.LAUNCHER \
-              -p "$APP_PACKAGE"
+              "$APP_PACKAGE" 2>/dev/null \
+              | tr -d '\r' \
+              | tail -n 1 || true
+          )"
+
+          if [[ -n "$COMPONENT" && "$COMPONENT" == */* ]]; then
+            echo "Launcher activity: $COMPONENT"
+
+            adb shell am start -W -n "$COMPONENT" \
+              2>&1 | tee diagnostics/app-launch.txt
+          else
+            echo "No launcher component resolved; trying monkey."
+
+            adb shell monkey \
+              -p "$APP_PACKAGE" \
+              -c android.intent.category.LAUNCHER \
+              1 2>&1 | tee diagnostics/app-launch.txt
           fi
 
-          sleep 8
+          sleep 10
 
           adb shell dumpsys activity activities \
-            > diagnostics/activities.txt
+            > diagnostics/activities-after-launch.txt
 
           adb shell dumpsys window \
-            > diagnostics/windows.txt
+            > diagnostics/windows-after-launch.txt
 
-          echo "Application launch command completed."
+          adb shell pidof "$APP_PACKAGE" \
+            > diagnostics/app-process.txt 2>&1 || true
+
+          adb exec-out screencap -p \
+            > diagnostics/app-screen.png || true
+
+          echo "Launch attempt completed."
+
+      # --------------------------------------------------
+      # 10. Bun runtime
+      # --------------------------------------------------
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.3.13"
+
+      # --------------------------------------------------
+      # 11. Start serve-emu
+      # --------------------------------------------------
 
       - name: Start browser streaming server
         shell: bash
@@ -354,59 +484,87 @@ jobs:
 
           mkdir -p diagnostics
 
+          echo "::add-mask::$SERVE_EMU_TOKEN"
+
           bunx serve-emu@latest \
             --host 0.0.0.0 \
             --port "$SERVE_PORT" \
             --token "$SERVE_EMU_TOKEN" \
+            --serial "$DEVICE_ID" \
             --max-fps 30 \
             --bit-rate 4000000 \
             --max-size 1280 \
             > /tmp/serve-emu-private.log 2>&1 &
 
           SERVE_PID=$!
+
           echo "$SERVE_PID" > diagnostics/serve-emu.pid
 
-          echo "Waiting for serve-emu..."
+          echo "Waiting for serve-emu health endpoint..."
 
-          ready=false
+          READY=false
 
           for attempt in $(seq 1 120); do
-            if curl -fsS "http://127.0.0.1:${SERVE_PORT}/health" \
+            if curl -fsS \
+              -H "Authorization: Bearer ${SERVE_EMU_TOKEN}" \
+              "http://127.0.0.1:${SERVE_PORT}/health" \
               -o diagnostics/serve-health.json; then
-              ready=true
+              READY=true
               break
             fi
 
             if ! kill -0 "$SERVE_PID" 2>/dev/null; then
               echo "::error::serve-emu exited unexpectedly."
-              tail -n 80 /tmp/serve-emu-private.log || true
+
+              sed -E \
+                "s/${SERVE_EMU_TOKEN}/[REDACTED]/g" \
+                /tmp/serve-emu-private.log \
+                | tail -n 100 || true
+
               exit 1
             fi
 
             sleep 2
           done
 
-          if [[ "$ready" != "true" ]]; then
+          if [[ "$READY" != "true" ]]; then
             echo "::error::serve-emu health check timed out."
-            tail -n 80 /tmp/serve-emu-private.log || true
+
+            sed -E \
+              "s/${SERVE_EMU_TOKEN}/[REDACTED]/g" \
+              /tmp/serve-emu-private.log \
+              | tail -n 100 || true
+
             exit 1
           fi
 
           echo "serve-emu is ready."
+
+      # --------------------------------------------------
+      # 12. Install cloudflared
+      # --------------------------------------------------
 
       - name: Install Cloudflare Tunnel
         shell: bash
         run: |
           set -euo pipefail
 
-          curl -fL --retry 3 --retry-delay 2 \
+          curl -fL \
+            --retry 4 \
+            --retry-delay 3 \
+            --retry-all-errors \
             "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" \
             -o cloudflared
 
           chmod +x cloudflared
+
           ./cloudflared --version
 
-      - name: Create secure browser tunnel
+      # --------------------------------------------------
+      # 13. Start Cloudflare Quick Tunnel
+      # --------------------------------------------------
+
+      - name: Create browser access tunnel
         shell: bash
         run: |
           set -euo pipefail
@@ -418,7 +576,7 @@ jobs:
           for attempt in 1 2 3; do
             LOG_FILE="diagnostics/cloudflared-${attempt}.log"
 
-            echo "Starting Cloudflare Quick Tunnel (attempt $attempt)..."
+            echo "Starting Cloudflare tunnel attempt ${attempt}..."
 
             ./cloudflared tunnel \
               --url "http://127.0.0.1:${SERVE_PORT}" \
@@ -427,11 +585,13 @@ jobs:
               > "$LOG_FILE" 2>&1 &
 
             TUNNEL_PID=$!
+
             echo "$TUNNEL_PID" > diagnostics/cloudflared.pid
 
             for check in $(seq 1 60); do
               TUNNEL_URL="$(
-                grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' \
+                grep -Eo \
+                  'https://[a-zA-Z0-9-]+\.trycloudflare\.com' \
                   "$LOG_FILE" \
                   | head -n 1 || true
               )"
@@ -462,83 +622,105 @@ jobs:
           done
 
           if [[ -z "$TUNNEL_URL" ]]; then
-            echo "::error::Cloudflare Quick Tunnel failed after three attempts."
-            echo "Check Cloudflare logs in the workflow artifacts."
+            echo "::error::Cloudflare tunnel failed after three attempts."
             exit 1
           fi
 
           echo "TUNNEL_URL=$TUNNEL_URL" >> "$GITHUB_ENV"
 
           {
-            echo "## Winzy Android browser session"
+            echo "## Winzy Android Browser Session"
             echo ""
-            echo "**Browser URL:** $TUNNEL_URL"
+            echo "**Browser URL:** ${TUNNEL_URL}"
             echo ""
-            echo "Open this URL with your secret token:"
+            echo "Open this URL with the token:"
             echo ""
             echo "\`${TUNNEL_URL}/?token=YOUR_SERVE_EMU_TOKEN\`"
             echo ""
-            echo "Replace YOUR_SERVE_EMU_TOKEN with the value you saved in GitHub Secrets."
+            echo "Replace YOUR_SERVE_EMU_TOKEN with your repository secret value."
             echo ""
-            echo "**Android:** API ${ANDROID_API}"
+            echo "**Android API:** ${ANDROID_API}"
             echo ""
-            echo "**ABI:** ${ANDROID_ABI} (ARM32 translation must be available)"
+            echo "**Emulator ABI:** ${ANDROID_ABI}"
             echo ""
-            echo "**Package:** ${APP_PACKAGE}"
+            echo "**Application:** ${APP_PACKAGE}"
             echo ""
             echo "**Session duration:** ${SESSION_MINUTES} minutes"
             echo ""
-            echo "Do not share the token or the authenticated browser session."
+            echo "Keep the token private. Anyone with an authenticated session can control the emulator."
           } >> "$GITHUB_STEP_SUMMARY"
 
           echo "Cloudflare tunnel is ready."
 
+      # --------------------------------------------------
+      # 14. Keep session alive
+      # --------------------------------------------------
+
       - name: Keep Android session alive
         shell: bash
+        env:
+          SERVE_EMU_TOKEN: ${{ secrets.SERVE_EMU_TOKEN }}
         run: |
           set -euo pipefail
 
-          echo "Android browser session is running."
-          echo "Session duration: ${SESSION_MINUTES} minutes."
+          echo "Android session is running."
+          echo "Duration: ${SESSION_MINUTES} minutes."
 
           for minute in $(seq 1 "$SESSION_MINUTES"); do
-            if ! kill -0 "$(cat diagnostics/serve-emu.pid)" 2>/dev/null; then
-              echo "::error::serve-emu stopped."
+            SERVE_PID="$(cat diagnostics/serve-emu.pid)"
+            TUNNEL_PID="$(cat diagnostics/cloudflared.pid)"
+
+            if ! kill -0 "$SERVE_PID" 2>/dev/null; then
+              echo "::error::serve-emu process stopped."
               exit 1
             fi
 
-            if ! kill -0 "$(cat diagnostics/cloudflared.pid)" 2>/dev/null; then
-              echo "::error::Cloudflare tunnel stopped."
+            if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+              echo "::error::Cloudflare tunnel process stopped."
               exit 1
             fi
 
             if (( minute % 5 == 0 )); then
               echo "Session active: ${minute}/${SESSION_MINUTES} minutes."
-              curl -fsS "http://127.0.0.1:${SERVE_PORT}/health" \
+
+              curl -fsS \
+                -H "Authorization: Bearer ${SERVE_EMU_TOKEN}" \
+                "http://127.0.0.1:${SERVE_PORT}/health" \
                 -o /dev/null
             fi
 
             sleep 60
           done
 
-          echo "Requested session duration completed."
+          echo "Session duration completed."
+
+      # --------------------------------------------------
+      # 15. Diagnostics
+      # --------------------------------------------------
 
       - name: Collect diagnostics
         if: always()
         shell: bash
         run: |
+          set +e
+
           mkdir -p diagnostics
 
           if command -v adb >/dev/null 2>&1; then
-            adb devices -l > diagnostics/adb-devices.txt 2>&1 || true
+            adb devices -l \
+              > diagnostics/adb-devices.txt 2>&1
 
-            adb shell getprop > diagnostics/device-properties.txt 2>&1 || true
-
-            adb logcat -d -t 3000 \
-              > diagnostics/logcat.txt 2>&1 || true
+            adb shell getprop \
+              > diagnostics/device-properties.txt 2>&1
 
             adb shell dumpsys activity activities \
-              > diagnostics/final-activities.txt 2>&1 || true
+              > diagnostics/final-activities.txt 2>&1
+
+            adb logcat -d -t 5000 \
+              > diagnostics/logcat.txt 2>&1
+
+            adb exec-out screencap -p \
+              > diagnostics/final-screen.png 2>/dev/null
           fi
 
           if [[ -f /tmp/serve-emu-private.log ]]; then
@@ -546,9 +728,45 @@ jobs:
               's/([?&]token=)[^ &]+/\1[REDACTED]/g' \
               /tmp/serve-emu-private.log \
               > diagnostics/serve-emu-redacted.log
+
+            if [[ -n "${SERVE_EMU_TOKEN:-}" ]]; then
+              sed -i \
+                "s/${SERVE_EMU_TOKEN}/[REDACTED]/g" \
+                diagnostics/serve-emu-redacted.log
+            fi
           fi
 
-          echo "Diagnostics collection completed."
+          echo "Diagnostics collection finished."
+
+      # --------------------------------------------------
+      # 16. Stop background processes
+      # --------------------------------------------------
+
+      - name: Stop background processes
+        if: always()
+        shell: bash
+        run: |
+          set +e
+
+          if [[ -f diagnostics/cloudflared.pid ]]; then
+            kill "$(cat diagnostics/cloudflared.pid)" 2>/dev/null
+          fi
+
+          if [[ -f diagnostics/serve-emu.pid ]]; then
+            kill "$(cat diagnostics/serve-emu.pid)" 2>/dev/null
+          fi
+
+          if [[ -f diagnostics/emulator.pid ]]; then
+            kill "$(cat diagnostics/emulator.pid)" 2>/dev/null
+          fi
+
+          adb emu kill 2>/dev/null || true
+
+          echo "Cleanup completed."
+
+      # --------------------------------------------------
+      # 17. Upload diagnostic artifact
+      # --------------------------------------------------
 
       - name: Upload diagnostics
         if: always()
@@ -557,4 +775,4 @@ jobs:
           name: winzy-android-diagnostics
           path: diagnostics/
           if-no-files-found: warn
-          retention-days: 3
+          retention-days: 5
