@@ -147,7 +147,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$LOG_DIR"
           nohup "$ANDROID_SDK_ROOT/emulator/emulator" \
-            -avd "$AVD_NAME" -port 5554 -no-window -no-audio -no-boot-anim \
+            -avd "$AVD_NAME" -port 5554 -no-window -no-boot-anim \
             -no-snapshot -gpu swiftshader_indirect -memory 4096 -cores 4 \
             -camera-back none -camera-front none -netdelay none -netspeed full \
             > "$LOG_DIR/emulator.log" 2>&1 &
@@ -170,8 +170,11 @@ jobs:
           adb -s "$EMULATOR_SERIAL" shell settings put global window_animation_scale 0 || true
           adb -s "$EMULATOR_SERIAL" shell settings put global transition_animation_scale 0 || true
           adb -s "$EMULATOR_SERIAL" shell settings put global animator_duration_scale 0 || true
-          # Keep the Pixel 2 hardware profile display size and density unchanged.
-          echo "Android boot completed with the stock AVD display profile."
+          adb -s "$EMULATOR_SERIAL" shell settings put system screen_off_timeout 2147483647 || true
+          adb -s "$EMULATOR_SERIAL" shell svc power stayon true || true
+          adb -s "$EMULATOR_SERIAL" shell input keyevent KEYCODE_WAKEUP || true
+          # Keep the stock AVD profile; only prevent the remote screen from sleeping.
+          echo "Android boot completed with the stock AVD display profile and stay-awake enabled."
 
       - name: Verify official Google Play components and stock build state
         shell: bash
@@ -220,6 +223,25 @@ jobs:
             adb -s "$EMULATOR_SERIAL" shell wm density
             adb devices -l
           } | tee "$LOG_DIR/device-info.txt"
+
+      - name: Start persistent Android crash-log capture
+        shell: bash
+        env:
+          LOG_DIR: ${{ runner.temp }}/android-logs
+        run: |
+          set -euo pipefail
+          mkdir -p "$LOG_DIR"
+          adb -s "$EMULATOR_SERIAL" logcat -c || true
+          # Keep the full Android log stream on the GitHub runner while the user
+          # installs/opens apps inside Bazaar. No second phone or local adb is used.
+          setsid adb -s "$EMULATOR_SERIAL" logcat -b all -v threadtime \
+            > "$LOG_DIR/live-logcat.txt" 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/logcat.pid"
+          sleep 2
+          kill -0 "$(cat "$RUNNER_TEMP/logcat.pid")" 2>/dev/null || {
+            echo "::error::Persistent logcat capture could not start."; exit 1;
+          }
+          echo "Persistent logcat capture is running on the GitHub runner."
 
       - name: Inspect Bazaar APK and detect launch component
         id: targetapp
@@ -684,9 +706,9 @@ jobs:
             --port "$SERVE_EMU_PORT" \
             --token "$SERVE_EMU_TOKEN" \
             --serial "$EMULATOR_SERIAL" \
-            --max-fps 30 \
-            --bit-rate 3000000 \
-            --max-size 1408 \
+            --max-fps 24 \
+            --bit-rate 1500000 \
+            --max-size 1024 \
             > "$LOG_DIR/serve-emu.log" 2>&1 &
           echo "$!" > "$RUNNER_TEMP/serve-emu.pid"
           READY=0
@@ -761,7 +783,11 @@ jobs:
             echo
             echo "**Android image:** Official Google Play system image (API $ANDROID_API), unmodified and non-rooted"
             echo
-            echo "**Integrity note:** This is still an emulator; no device identity spoofing or anti-detection bypass is applied."
+            echo "**Integrity note:** This is an official, non-rooted emulator. No device identity spoofing or anti-detection bypass is applied."
+            echo
+            echo "**Data path:** Bazaar and the video app run inside this GitHub runner. Use one browser connection to avoid a second copy of the remote screen stream."
+            echo
+            echo "**Stream cap:** 1.5 Mbps, up to 1024 pixels and 24 FPS. The video app's own source bitrate is controlled inside that app."
             echo
             echo "**Browser URL:** $TUNNEL_URL"
             echo
@@ -818,17 +844,38 @@ jobs:
           timeout 30s adb -s "$EMULATOR_SERIAL" shell getprop > "$LOG_DIR/android-properties.txt" 2>&1
           timeout 30s adb -s "$EMULATOR_SERIAL" shell pm path com.android.vending > "$LOG_DIR/google-play-store-path.txt" 2>&1
           timeout 30s adb -s "$EMULATOR_SERIAL" shell pm path com.google.android.gms > "$LOG_DIR/google-play-services-path.txt" 2>&1
-          timeout 30s adb -s "$EMULATOR_SERIAL" shell getprop ro.build.fingerprint > "$LOG_DIR/build-fingerprint.txt" 2>&1
-          timeout 30s adb -s "$EMULATOR_SERIAL" shell getprop ro.build.tags > "$LOG_DIR/build-tags.txt" 2>&1
-          timeout 30s adb -s "$EMULATOR_SERIAL" shell pm list packages -3 > "$LOG_DIR/installed-packages.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell pm list packages -3 -f > "$LOG_DIR/installed-third-party-packages.txt" 2>&1
           timeout 30s adb -s "$EMULATOR_SERIAL" shell dumpsys activity activities > "$LOG_DIR/activity-info.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell dumpsys activity top > "$LOG_DIR/foreground-activity.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell dumpsys activity lastanr > "$LOG_DIR/last-anr.txt" 2>&1
           timeout 30s adb -s "$EMULATOR_SERIAL" shell dumpsys window > "$LOG_DIR/window-info.txt" 2>&1
           timeout 30s adb -s "$EMULATOR_SERIAL" shell dumpsys input > "$LOG_DIR/input-info.txt" 2>&1
-          timeout 30s adb -s "$EMULATOR_SERIAL" shell dumpsys package "$APP_PACKAGE" > "$LOG_DIR/target-app-package.txt" 2>&1
-          timeout 30s adb -s "$EMULATOR_SERIAL" shell cmd package resolve-activity --brief "$APP_PACKAGE" > "$LOG_DIR/target-app-resolved-activity.txt" 2>&1
-          timeout 30s adb -s "$EMULATOR_SERIAL" shell pidof "$APP_PACKAGE" > "$LOG_DIR/target-app-pid.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell dumpsys package "$APP_PACKAGE" > "$LOG_DIR/bazaar-package.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell cmd package resolve-activity --brief "$APP_PACKAGE" > "$LOG_DIR/bazaar-resolved-activity.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell pidof "$APP_PACKAGE" > "$LOG_DIR/bazaar-pid.txt" 2>&1
           timeout 30s adb -s "$EMULATOR_SERIAL" exec-out screencap -p > "$LOG_DIR/final-screen.png" 2>/dev/null
-          timeout 45s adb -s "$EMULATOR_SERIAL" logcat -d -v threadtime -t 10000 > "$LOG_DIR/logcat.txt" 2>&1
+          timeout 45s adb -s "$EMULATOR_SERIAL" logcat -d -b all -v threadtime -t 30000 > "$LOG_DIR/logcat-buffer.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" logcat -d -b crash -v threadtime -t 10000 > "$LOG_DIR/crash-buffer.txt" 2>&1
+          if [[ -f "$LOG_DIR/live-logcat.txt" ]]; then
+            grep -iE 'FATAL EXCEPTION|Fatal signal|Process:|ANR in|am_crash|UnsatisfiedLinkError|dlopen failed|NoClassDefFoundError|ClassNotFoundException|SIGABRT|SIGSEGV|AndroidRuntime|MediaDrm|Widevine|MediaCodec' \
+              "$LOG_DIR/live-logcat.txt" | tail -n 800 > "$LOG_DIR/crash-and-media-highlights.txt" || true
+          fi
+          # Android DropBox keeps structured crash and ANR reports beyond the short logcat ring buffer.
+          for TAG in data_app_crash data_app_native_crash system_app_crash system_app_native_crash anr; do
+            timeout 20s adb -s "$EMULATOR_SERIAL" shell dumpsys dropbox --print "$TAG" \
+              > "$LOG_DIR/dropbox-${TAG}.txt" 2>&1 || true
+          done
+          # Save package metadata for apps installed interactively from Bazaar.
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell pm list packages -3 \
+            | tr -d '\r' | sed 's/^package://' > "$LOG_DIR/third-party-package-names.txt"
+          while IFS= read -r PKG; do
+            [[ -n "$PKG" ]] || continue
+            SAFE_NAME="$(printf '%s' "$PKG" | tr -c 'A-Za-z0-9._-' '_')"
+            timeout 15s adb -s "$EMULATOR_SERIAL" shell dumpsys package "$PKG" \
+              > "$LOG_DIR/package-${SAFE_NAME}.txt" 2>&1 || true
+            timeout 15s adb -s "$EMULATOR_SERIAL" shell pm path "$PKG" \
+              > "$LOG_DIR/apk-paths-${SAFE_NAME}.txt" 2>&1 || true
+          done < "$LOG_DIR/third-party-package-names.txt"
           [[ -f "$RUNNER_TEMP/serve-emu-health.json" ]] && cp "$RUNNER_TEMP/serve-emu-health.json" "$LOG_DIR/serve-emu-health.json"
           [[ -f "$RUNNER_TEMP/tunnel-health.json" ]] && cp "$RUNNER_TEMP/tunnel-health.json" "$LOG_DIR/tunnel-health.json"
           python3 - "$SERVE_EMU_TOKEN" "$LOG_DIR" <<'PY'
@@ -836,10 +883,14 @@ jobs:
           token, root = sys.argv[1], pathlib.Path(sys.argv[2])
           if token:
               for path in root.rglob('*'):
-                  if not path.is_file(): continue
-                  try: data = path.read_text(encoding='utf-8')
-                  except Exception: continue
-                  if token in data: path.write_text(data.replace(token, '[REDACTED]'), encoding='utf-8')
+                  if not path.is_file():
+                      continue
+                  try:
+                      data = path.read_text(encoding='utf-8')
+                  except Exception:
+                      continue
+                  if token in data:
+                      path.write_text(data.replace(token, '[REDACTED]'), encoding='utf-8')
           print('Diagnostic token redaction completed.')
           PY
           find "$LOG_DIR" -maxdepth 1 -type f -printf '%f\n' | sort
@@ -848,7 +899,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bazaar-android-diagnostics-${{ github.run_number }}
+          name: bazaar-android-crash-diagnostics-${{ github.run_number }}
           path: ${{ runner.temp }}/android-logs/
           if-no-files-found: warn
           retention-days: 7
@@ -858,7 +909,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          for FILE in "$RUNNER_TEMP/cloudflared.pid" "$RUNNER_TEMP/serve-emu.pid" "$RUNNER_TEMP/emulator.pid"; do
+          for FILE in "$RUNNER_TEMP/cloudflared.pid" "$RUNNER_TEMP/serve-emu.pid" "$RUNNER_TEMP/logcat.pid" "$RUNNER_TEMP/emulator.pid"; do
             [[ -f "$FILE" ]] || continue
             PID="$(cat "$FILE")"
             [[ "$PID" =~ ^[0-9]+$ ]] || continue
