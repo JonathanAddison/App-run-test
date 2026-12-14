@@ -1,4 +1,4 @@
-name: Bazaar Android Browser Emulator
+name: Bazaar Android Browser Emulator (Optimized)
 
 on:
   workflow_dispatch:
@@ -23,6 +23,14 @@ on:
         required: false
         default: ""
         type: string
+      stream_profile:
+        description: "Low-latency uses fewer pixels; balanced trades a little latency for a sharper image"
+        required: true
+        default: "low-latency"
+        type: choice
+        options:
+          - low-latency
+          - balanced
 
 permissions:
   contents: read
@@ -33,7 +41,7 @@ concurrency:
 
 jobs:
   emulator:
-    name: Install Bazaar and expose Android emulator
+    name: Install Bazaar and expose optimized Android emulator
     runs-on: ubuntu-24.04
     timeout-minutes: 350
 
@@ -43,7 +51,8 @@ jobs:
       AVD_NAME: Bazaar_API_30
       EMULATOR_SERIAL: emulator-5554
       SERVE_EMU_PORT: "3300"
-      # Pin the upstream source so the locally patched browser UI is reproducible.
+      # Keep the patched UI reproducible. Upgrade this pin only together with
+      # a verified rebase of the mobile pointer/fullscreen patches.
       SERVE_EMU_REF: "71adcd73e274b24bc5c77f763cfbf483700a0494"
 
     steps:
@@ -57,6 +66,7 @@ jobs:
           APK_PATH_INPUT: ${{ inputs.apk_path }}
           APP_PACKAGE_INPUT: ${{ inputs.app_package }}
           APP_ACTIVITY_INPUT: ${{ inputs.app_activity }}
+          STREAM_PROFILE_INPUT: ${{ inputs.stream_profile }}
           SERVE_EMU_TOKEN: ${{ secrets.SERVE_EMU_TOKEN }}
         run: |
           set -euo pipefail
@@ -73,21 +83,59 @@ jobs:
           if [[ -n "$APP_ACTIVITY_INPUT" ]]; then
             [[ "$APP_ACTIVITY_INPUT" =~ ^(\.?[A-Za-z][A-Za-z0-9_.$]*|[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_.$]*)+)$ ]] || { echo "::error::Invalid Activity override."; exit 1; }
           fi
+          case "$STREAM_PROFILE_INPUT" in
+            low-latency)
+              ANDROID_DISPLAY_SIZE="432x936"
+              ANDROID_DISPLAY_DENSITY="320"
+              STREAM_MAX_FPS="30"
+              STREAM_BIT_RATE="1800000"
+              STREAM_MAX_SIZE="720"
+              ;;
+            balanced)
+              ANDROID_DISPLAY_SIZE="480x1040"
+              ANDROID_DISPLAY_DENSITY="360"
+              STREAM_MAX_FPS="30"
+              STREAM_BIT_RATE="2400000"
+              STREAM_MAX_SIZE="864"
+              ;;
+            *) echo "::error::Unsupported stream profile: $STREAM_PROFILE_INPUT"; exit 1 ;;
+          esac
           {
             echo "SESSION_SECONDS=$((SESSION_MINUTES * 60))"
             echo "APK_PATH_INPUT=$APK_PATH_INPUT"
             echo "APP_PACKAGE_INPUT=$APP_PACKAGE_INPUT"
             echo "APP_ACTIVITY_INPUT=$APP_ACTIVITY_INPUT"
+            echo "STREAM_PROFILE=$STREAM_PROFILE_INPUT"
+            echo "ANDROID_DISPLAY_SIZE=$ANDROID_DISPLAY_SIZE"
+            echo "ANDROID_DISPLAY_DENSITY=$ANDROID_DISPLAY_DENSITY"
+            echo "STREAM_MAX_FPS=$STREAM_MAX_FPS"
+            echo "STREAM_BIT_RATE=$STREAM_BIT_RATE"
+            echo "STREAM_MAX_SIZE=$STREAM_MAX_SIZE"
           } >> "$GITHUB_ENV"
-          echo "Configuration validated: apk=$APK_PATH_INPUT package_override=${APP_PACKAGE_INPUT:-<auto>} activity_override=${APP_ACTIVITY_INPUT:-<auto>} duration=${SESSION_MINUTES}m"
+          echo "Configuration validated: apk=$APK_PATH_INPUT profile=$STREAM_PROFILE_INPUT display=$ANDROID_DISPLAY_SIZE density=$ANDROID_DISPLAY_DENSITY stream=${STREAM_MAX_FPS}fps/${STREAM_BIT_RATE}bps/max-edge-${STREAM_MAX_SIZE} package_override=${APP_PACKAGE_INPUT:-<auto>} activity_override=${APP_ACTIVITY_INPUT:-<auto>} duration=${SESSION_MINUTES}m"
 
-      - name: Check KVM acceleration
+      - name: Inspect runner CPU, memory, KVM and GPU devices
         shell: bash
+        env:
+          LOG_DIR: ${{ runner.temp }}/android-logs
         run: |
           set -euo pipefail
-          [[ -e /dev/kvm ]] || { echo "::error::KVM is unavailable on this runner."; exit 1; }
+          mkdir -p "$LOG_DIR"
+          {
+            echo "UTC=$(date -u +%FT%TZ)"
+            echo "CPU_THREADS=$(nproc)"
+            echo "--- lscpu ---"
+            lscpu
+            echo "--- memory ---"
+            free -h
+            echo "--- KVM ---"
+            ls -l /dev/kvm 2>&1 || true
+            echo "--- DRM devices ---"
+            ls -la /dev/dri 2>&1 || true
+          } | tee "$LOG_DIR/runner-hardware.txt"
+          [[ -e /dev/kvm ]] || { echo "::error::KVM is unavailable. x86_64 emulation would be prohibitively slow without hardware virtualization."; exit 1; }
           sudo chmod 666 /dev/kvm || true
-          ls -l /dev/kvm
+          echo "KVM is CPU virtualization acceleration; it does not provide a physical GPU to this GitHub-hosted runner. The emulator will use software graphics rendering."
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -144,9 +192,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$LOG_DIR"
+          # Verify CPU virtualization separately from graphics acceleration.
+          "$ANDROID_SDK_ROOT/emulator/emulator" -accel-check 2>&1 | tee "$LOG_DIR/emulator-accel-check.txt"
+          # GitHub-hosted Ubuntu has no exposed physical GPU. Use the supported
+          # software renderer; do not force -gpu host on this headless runner.
           nohup "$ANDROID_SDK_ROOT/emulator/emulator" \
             -avd "$AVD_NAME" -port 5554 -no-window -no-audio -no-boot-anim \
-            -no-snapshot -gpu swiftshader_indirect -memory 4096 -cores 4 \
+            -no-snapshot -gpu software -memory 3072 -cores 2 \
             -camera-back none -camera-front none -netdelay none -netspeed full \
             > "$LOG_DIR/emulator.log" 2>&1 &
           echo "$!" > "$RUNNER_TEMP/emulator.pid"
@@ -168,9 +220,19 @@ jobs:
           adb -s "$EMULATOR_SERIAL" shell settings put global window_animation_scale 0 || true
           adb -s "$EMULATOR_SERIAL" shell settings put global transition_animation_scale 0 || true
           adb -s "$EMULATOR_SERIAL" shell settings put global animator_duration_scale 0 || true
-          # 648x1404 portrait matches a modern 19.5:9 phone viewport while staying below one megapixel.
-          adb -s "$EMULATOR_SERIAL" shell wm size 648x1404 || true
-          adb -s "$EMULATOR_SERIAL" shell wm density 360 || true
+          # Profile is applied to Android's logical display; serve-emu then downsizes
+          # the encoded stream again. This reduces both guest rendering and H.264 work.
+          adb -s "$EMULATOR_SERIAL" shell wm size "$ANDROID_DISPLAY_SIZE"
+          adb -s "$EMULATOR_SERIAL" shell wm density "$ANDROID_DISPLAY_DENSITY"
+          {
+            echo "display_size=$ANDROID_DISPLAY_SIZE"
+            echo "display_density=$ANDROID_DISPLAY_DENSITY"
+            echo "stream_max_fps=$STREAM_MAX_FPS"
+            echo "stream_bit_rate=$STREAM_BIT_RATE"
+            echo "stream_max_size=$STREAM_MAX_SIZE"
+            echo "gpu_mode=software (no physical GPU exposed by GitHub-hosted runner)"
+            echo "guest_cores=2 guest_memory_mb=3072"
+          } | tee "$LOG_DIR/performance-profile.txt"
           echo "Android boot completed."
 
       - name: Inspect Android emulator
@@ -187,8 +249,13 @@ jobs:
             echo "ABIs32: $(adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abilist32 | tr -d '\r')"
             adb -s "$EMULATOR_SERIAL" shell wm size
             adb -s "$EMULATOR_SERIAL" shell wm density
+            echo "--- graphics properties ---"
+            adb -s "$EMULATOR_SERIAL" shell getprop | grep -Ei 'egl|gles|vulkan|graphics|hwui|gpu' || true
+            echo "--- adb devices ---"
             adb devices -l
           } | tee "$LOG_DIR/device-info.txt"
+          grep -Ei 'vulkan_mode_selected|swiftshader|lavapipe|llvmpipe|OpenGL|OpenGL ES|renderer|gfxstream|GPU' "$LOG_DIR/emulator.log" \
+            > "$LOG_DIR/renderer-diagnostics.txt" || true
 
       - name: Inspect Bazaar APK and detect launch component
         id: targetapp
@@ -498,8 +565,8 @@ jobs:
           # Wait for Android ActivityManager to report the explicit launch result.
           replace_once(
               'packages/serve-emu/src/app-management.ts',
-              'serial, ["am", "start", "-n", shellQuote(component)], dependencies);',
-              'serial, ["am", "start", "-W", "-n", shellQuote(component)], dependencies);',
+               '      serial, ["am", "start", "-n", shellQuote(component)], dependencies);',
+              '      serial, ["am", "start", "-W", "-n", shellQuote(component)], dependencies);',
           )
 
           # A cancelled touch releases at its last valid position, not (0,0).
@@ -648,14 +715,18 @@ jobs:
           set -euo pipefail
           mkdir -p "$LOG_DIR"
           cd "$SERVE_EMU_SOURCE"
+          # The source is pinned to a verified commit; skip the CLI's optional
+          # update lookup so startup does not depend on a registry check.
+          export SERVE_EMU_UPDATE_CHECK=0
           setsid bun run packages/serve-emu/src/cli.ts \
-            --host 0.0.0.0 \
+            --host 127.0.0.1 \
             --port "$SERVE_EMU_PORT" \
             --token "$SERVE_EMU_TOKEN" \
             --serial "$EMULATOR_SERIAL" \
-            --max-fps 30 \
-            --bit-rate 3000000 \
-            --max-size 1408 \
+            --max-fps "$STREAM_MAX_FPS" \
+            --bit-rate "$STREAM_BIT_RATE" \
+            --max-size "$STREAM_MAX_SIZE" \
+            --max-devices 1 \
             > "$LOG_DIR/serve-emu.log" 2>&1 &
           echo "$!" > "$RUNNER_TEMP/serve-emu.pid"
           READY=0
@@ -743,28 +814,88 @@ jobs:
             echo "**Device:** $EMULATOR_SERIAL"
             echo
             echo "**Session:** $((SESSION_SECONDS / 60)) minutes"
+            echo
+            echo "**Profile:** $STREAM_PROFILE"
+            echo
+            echo "**Display:** $ANDROID_DISPLAY_SIZE @ ${ANDROID_DISPLAY_DENSITY} dpi"
+            echo
+            echo "**Stream cap:** ${STREAM_MAX_FPS} FPS, ${STREAM_BIT_RATE} bit/s, max edge ${STREAM_MAX_SIZE}px"
+            echo
+            echo "**Graphics:** software renderer (GitHub-hosted runner has no attached GPU)"
+            echo
+            echo "> Note: scrcpy streams only changed frames. An idle/static screen can legitimately show 0 FPS; test while scrolling or animating."
           } >> "$GITHUB_STEP_SUMMARY"
           echo "Cloudflare tunnel is online: $TUNNEL_URL"
 
-      - name: Keep Android emulator online
+      - name: Keep emulator online and collect continuous telemetry
         shell: bash
         env:
           SERVE_EMU_TOKEN: ${{ secrets.SERVE_EMU_TOKEN }}
+          LOG_DIR: ${{ runner.temp }}/android-logs
         run: |
           set -euo pipefail
+          mkdir -p "$LOG_DIR"
           END_TIME=$(( $(date +%s) + SESSION_SECONDS ))
           ELAPSED=0
+          LAST_MINUTE=0
+          HEALTH_LOG="$LOG_DIR/health-samples.ndjson"
+          PROCESS_LOG="$LOG_DIR/process-usage.txt"
+          : > "$HEALTH_LOG"
+          : > "$PROCESS_LOG"
+
+          sample_health() {
+            local source="$1" url="$2" body meta code seconds ts
+            body="$RUNNER_TEMP/health-${source}.json"
+            : > "$body"
+            meta="$(curl -sS --max-time 8 -o "$body" -w '%{http_code} %{time_total}' \
+              -H "Authorization: Bearer $SERVE_EMU_TOKEN" "$url" 2>/dev/null || true)"
+            code="000"; seconds="0"
+            if [[ -n "$meta" ]]; then read -r code seconds <<< "$meta"; fi
+            ts="$(date -u +%FT%TZ)"
+            if jq -e . "$body" >/dev/null 2>&1; then
+              jq -cn --arg ts "$ts" --arg source "$source" --arg code "$code" \
+                --arg seconds "$seconds" --slurpfile health "$body" \
+                '($health[0] // {}) as $h |
+                 {timestamp:$ts,source:$source,http_code:($code|tonumber),request_seconds:($seconds|tonumber),
+                  metrics:{status:($h.status // null),sourceState:($h.sourceState // null),
+                    sourceFps:($h.sourceFps // null),sourceFrameAgeMs:($h.sourceFrameAgeMs // null),
+                    frames:($h.frames // null),droppedFrames:($h.droppedFrames // null),
+                    backpressureEvents:($h.backpressureEvents // null),
+                    videoResetsLastMinute:($h.videoResetsLastMinute // null),
+                    clients:($h.clients // null),recovering:($h.recovering == true),
+                    capture:($h.stream.capture // null)},health:$h}' \
+                >> "$HEALTH_LOG"
+            else
+              jq -cn --arg ts "$ts" --arg source "$source" --arg code "$code" \
+                --arg seconds "$seconds" --rawfile body "$body" \
+                '{timestamp:$ts,source:$source,http_code:($code|tonumber),request_seconds:($seconds|tonumber),body:$body}' \
+                >> "$HEALTH_LOG"
+            fi
+          }
+
+          adb -s "$EMULATOR_SERIAL" shell dumpsys gfxinfo "$APP_PACKAGE" reset >/dev/null 2>&1 || true
           echo "Emulator URL: $TUNNEL_URL"
           echo "Session duration: $((SESSION_SECONDS / 60)) minutes"
+          echo "Health telemetry: local every 15s; tunneled endpoint every 60s."
           while (( $(date +%s) < END_TIME )); do
             sleep 15
-            ELAPSED=$((ELAPSED + 15))
+            ELAPSED=$(( $(date +%s) - (END_TIME - SESSION_SECONDS) ))
             adb -s "$EMULATOR_SERIAL" get-state >/dev/null 2>&1 || { echo "::error::Emulator disconnected."; exit 1; }
             kill -0 "$(cat "$RUNNER_TEMP/serve-emu.pid")" 2>/dev/null || { echo "::error::serve-emu stopped."; exit 1; }
             kill -0 "$(cat "$RUNNER_TEMP/cloudflared.pid")" 2>/dev/null || { echo "::error::Cloudflare tunnel stopped."; exit 1; }
-            if (( ELAPSED % 60 == 0 )); then
-              curl -fsS --max-time 10 -H "Authorization: Bearer $SERVE_EMU_TOKEN" \
-                "http://127.0.0.1:${SERVE_EMU_PORT}/health" >/dev/null
+
+            sample_health local "http://127.0.0.1:${SERVE_EMU_PORT}/health"
+            CURRENT_MINUTE=$((ELAPSED / 60))
+            if (( CURRENT_MINUTE > LAST_MINUTE )); then
+              LAST_MINUTE=$CURRENT_MINUTE
+              sample_health tunnel "$TUNNEL_URL/health"
+              timeout 15s adb -s "$EMULATOR_SERIAL" shell dumpsys gfxinfo "$APP_PACKAGE" \
+                > "$LOG_DIR/gfxinfo-${ELAPSED}s.txt" 2>&1 || true
+              {
+                echo "--- $(date -u +%FT%TZ) elapsed=${ELAPSED}s ---"
+                ps -eo pid,ppid,pcpu,pmem,rss,etime,comm | awk 'NR==1 || /emulator|qemu-system|bun|cloudflared/'
+                free -m
+              } >> "$PROCESS_LOG"
               echo "Session active: $((ELAPSED / 60)) minute(s) elapsed."
             fi
           done
@@ -788,8 +919,11 @@ jobs:
           timeout 30s adb -s "$EMULATOR_SERIAL" shell dumpsys package "$APP_PACKAGE" > "$LOG_DIR/target-app-package.txt" 2>&1
           timeout 30s adb -s "$EMULATOR_SERIAL" shell cmd package resolve-activity --brief "$APP_PACKAGE" > "$LOG_DIR/target-app-resolved-activity.txt" 2>&1
           timeout 30s adb -s "$EMULATOR_SERIAL" shell pidof "$APP_PACKAGE" > "$LOG_DIR/target-app-pid.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell dumpsys gfxinfo "$APP_PACKAGE" > "$LOG_DIR/target-app-gfxinfo-final.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell dumpsys SurfaceFlinger --latency > "$LOG_DIR/surfaceflinger-latency.txt" 2>&1
           timeout 30s adb -s "$EMULATOR_SERIAL" exec-out screencap -p > "$LOG_DIR/final-screen.png" 2>/dev/null
           timeout 45s adb -s "$EMULATOR_SERIAL" logcat -d -v threadtime -t 10000 > "$LOG_DIR/logcat.txt" 2>&1
+          grep -Ei 'vulkan_mode_selected|swiftshader|lavapipe|llvmpipe|OpenGL|OpenGL ES|renderer|gfxstream|GPU' "$LOG_DIR/emulator.log" > "$LOG_DIR/renderer-diagnostics.txt" 2>/dev/null || true
           [[ -f "$RUNNER_TEMP/serve-emu-health.json" ]] && cp "$RUNNER_TEMP/serve-emu-health.json" "$LOG_DIR/serve-emu-health.json"
           [[ -f "$RUNNER_TEMP/tunnel-health.json" ]] && cp "$RUNNER_TEMP/tunnel-health.json" "$LOG_DIR/tunnel-health.json"
           python3 - "$SERVE_EMU_TOKEN" "$LOG_DIR" <<'PY'
@@ -803,13 +937,52 @@ jobs:
                   if token in data: path.write_text(data.replace(token, '[REDACTED]'), encoding='utf-8')
           print('Diagnostic token redaction completed.')
           PY
+          if [[ -s "$LOG_DIR/health-samples.ndjson" ]]; then
+            python3 - "$LOG_DIR/health-samples.ndjson" "$LOG_DIR/health-summary.txt" <<'PY'
+          import json, pathlib, statistics, sys
+          source = pathlib.Path(sys.argv[1])
+          output = pathlib.Path(sys.argv[2])
+          rows = []
+          for line in source.read_text(encoding="utf-8", errors="replace").splitlines():
+              try:
+                  rows.append(json.loads(line))
+              except Exception:
+                  continue
+          lines = [f"total_samples={len(rows)}"]
+          for origin in ("local", "tunnel"):
+              group = [r for r in rows if r.get("source") == origin and isinstance(r.get("metrics"), dict)]
+              if not group:
+                  lines.append(f"{origin}: no valid health samples")
+                  continue
+              fps = [float(r["metrics"]["sourceFps"]) for r in group if isinstance(r["metrics"].get("sourceFps"), (int, float))]
+              ages = [float(r["metrics"]["sourceFrameAgeMs"]) for r in group if isinstance(r["metrics"].get("sourceFrameAgeMs"), (int, float))]
+              states = {}
+              for row in group:
+                  state = str(row["metrics"].get("sourceState", "unknown"))
+                  states[state] = states.get(state, 0) + 1
+              lines.append(f"{origin}: samples={len(group)} http_ok={sum(r.get('http_code') == 200 for r in group)} source_states={json.dumps(states, sort_keys=True)}")
+              if fps:
+                  lines.append(f"{origin}: source_fps_min={min(fps):.2f} median={statistics.median(fps):.2f} max={max(fps):.2f}")
+              if ages:
+                  lines.append(f"{origin}: source_frame_age_ms_max={max(ages):.0f}")
+              last = group[-1]["metrics"]
+              for key in ("status", "sourceState", "sourceFps", "sourceFrameAgeMs", "frames", "droppedFrames", "backpressureEvents", "videoResetsLastMinute", "clients", "recovering", "capture"):
+                  if key in last:
+                      lines.append(f"{origin}: last_{key}={last[key]}")
+          output.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print(output.read_text(encoding="utf-8"))
+          PY
+            cat "$LOG_DIR/health-summary.txt" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No health telemetry was captured." | tee "$LOG_DIR/health-summary.txt" >> "$GITHUB_STEP_SUMMARY"
+          fi
           find "$LOG_DIR" -maxdepth 1 -type f -printf '%f\n' | sort
 
       - name: Upload diagnostic logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bazaar-android-diagnostics-${{ github.run_number }}
+          name: bazaar-android-optimized-diagnostics-${{ github.run_number }}
           path: ${{ runner.temp }}/android-logs/
           if-no-files-found: warn
           retention-days: 7
