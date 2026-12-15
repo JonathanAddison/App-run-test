@@ -236,9 +236,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$LOG_DIR"
-          BRIDGE_PROP="$(adb -s "$EMULATOR_SERIAL" shell getprop ro.dalvik.vm.native.bridge | tr -d '\\r')"
-          ABILIST="$(adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abilist | tr -d '\\r')"
-          PRIMARY_ABI="$(adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abi | tr -d '\\r')"
+          BRIDGE_PROP="$(adb -s "$EMULATOR_SERIAL" shell getprop ro.dalvik.vm.native.bridge | tr -d '\r')"
+          ABILIST="$(adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abilist | tr -d '\r')"
+          PRIMARY_ABI="$(adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abi | tr -d '\r')"
           {
             echo "ro.dalvik.vm.native.bridge=$BRIDGE_PROP"
             echo "ro.product.cpu.abilist=$ABILIST"
@@ -784,35 +784,60 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$LOG_DIR"
+          : > "$LOG_DIR/cloudflared.log"
+          rm -f "$RUNNER_TEMP/cloudflared.pid" "$RUNNER_TEMP/tunnel-health.json"
+
+          # Create exactly one Quick Tunnel per job. The previous workflow killed a
+          # registered tunnel whenever its public self-probe was slow, then created
+          # several more tunnels; that retry storm triggered Cloudflare Tunnelstore 429s.
+          setsid "$CLOUDFLARED" tunnel --no-autoupdate --protocol http2 \
+            --url "http://127.0.0.1:${SERVE_EMU_PORT}" \
+            > "$LOG_DIR/cloudflared.log" 2>&1 &
+          PID=$!
+          echo "$PID" > "$RUNNER_TEMP/cloudflared.pid"
+
           TUNNEL_URL=""
-          for ATTEMPT in 1 2 3 4 5; do
-            echo "Starting Cloudflare Quick Tunnel attempt $ATTEMPT/5..."
-            : > "$LOG_DIR/cloudflared.log"
-            setsid "$CLOUDFLARED" tunnel --no-autoupdate \
-              --url "http://127.0.0.1:${SERVE_EMU_PORT}" \
-              > "$LOG_DIR/cloudflared.log" 2>&1 &
-            PID=$!
-            echo "$PID" > "$RUNNER_TEMP/cloudflared.pid"
-            for i in $(seq 1 60); do
-              TUNNEL_URL="$(grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$LOG_DIR/cloudflared.log" | head -n 1 || true)"
-              if [[ -n "$TUNNEL_URL" ]] && curl -fsS --max-time 10 \
-                -H "Authorization: Bearer $SERVE_EMU_TOKEN" "$TUNNEL_URL/health" \
-                > "$RUNNER_TEMP/tunnel-health.json" 2>/dev/null; then break; fi
-              if ! kill -0 "$PID" 2>/dev/null; then break; fi
-              sleep 2
-            done
-            if [[ -n "$TUNNEL_URL" ]] && curl -fsS --max-time 10 \
-              -H "Authorization: Bearer $SERVE_EMU_TOKEN" "$TUNNEL_URL/health" >/dev/null 2>&1; then
+          REGISTERED=0
+          for i in $(seq 1 90); do
+            TUNNEL_URL="$(grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$LOG_DIR/cloudflared.log" | head -n 1 || true)"
+            if grep -Fq 'Registered tunnel connection' "$LOG_DIR/cloudflared.log"; then
+              REGISTERED=1
+            fi
+            if [[ -n "$TUNNEL_URL" && "$REGISTERED" == 1 ]]; then
               break
             fi
-            echo "Tunnel attempt $ATTEMPT failed."
-            tail -n 80 "$LOG_DIR/cloudflared.log" || true
-            kill -- "-$PID" 2>/dev/null || true
-            kill "$PID" 2>/dev/null || true
-            TUNNEL_URL=""
-            (( ATTEMPT == 5 )) || sleep 20
+            if ! kill -0 "$PID" 2>/dev/null; then
+              echo "::error::cloudflared exited before registering a tunnel connection."
+              tail -n 160 "$LOG_DIR/cloudflared.log" || true
+              exit 1
+            fi
+            sleep 2
           done
-          [[ -n "$TUNNEL_URL" ]] || { echo "::error::Could not establish a healthy Cloudflare Quick Tunnel."; exit 1; }
+
+          if [[ -z "$TUNNEL_URL" || "$REGISTERED" != 1 ]]; then
+            echo "::error::Cloudflare did not create and register a Quick Tunnel within 180 seconds."
+            tail -n 160 "$LOG_DIR/cloudflared.log" || true
+            exit 1
+          fi
+
+          # A public self-probe is useful diagnostics, but it is not allowed to
+          # destroy a tunnel that has already registered. Cloudflare edge hostname
+          # propagation can lag behind the connector registration.
+          HTTP_CODE="$(curl -sS --connect-timeout 5 --max-time 12 \
+            -H "Authorization: Bearer $SERVE_EMU_TOKEN" \
+            -o "$RUNNER_TEMP/tunnel-health.json" -w '%{http_code}' \
+            "$TUNNEL_URL/health" 2> "$LOG_DIR/tunnel-health-probe-error.txt" || true)"
+          if [[ "$HTTP_CODE" == "200" ]]; then
+            echo "Public tunnel health probe: HTTP 200."
+            echo "public_health_probe_http_status=200" > "$LOG_DIR/tunnel-startup-status.txt"
+          else
+            echo "::warning::Cloudflare connection is registered, but the optional public /health self-probe returned HTTP ${HTTP_CODE:-000}. Keeping this single registered tunnel alive; test the browser URL from your device."
+            echo "public_health_probe_http_status=${HTTP_CODE:-000}" > "$LOG_DIR/tunnel-startup-status.txt"
+            if [[ -s "$LOG_DIR/tunnel-health-probe-error.txt" ]]; then
+              sed -n '1,20p' "$LOG_DIR/tunnel-health-probe-error.txt" >> "$LOG_DIR/tunnel-startup-status.txt"
+            fi
+          fi
+
           echo "TUNNEL_URL=$TUNNEL_URL" >> "$GITHUB_ENV"
           {
             echo "## Bazaar Android Emulator"
@@ -821,7 +846,7 @@ jobs:
             echo
             echo "**Android image:** Official Google APIs API $ANDROID_API x86_64 userdebug image (Google Play Store app is not included; GMS Core is present)"
             echo
-            echo "**Integrity note:** The stock system image and installed target APK are not patched or re-signed. ADB root is used only after Bazaar installs Winzy, to extract the app's own signed ARM64 libraries into its Android-assigned nativeLibraryDir. No device identity spoofing or anti-detection bypass is applied."
+            echo "**Integrity note:** The stock system image and installed target APK are not patched or re-signed. ADB root is used only after Bazaar installs Winzy, to extract the app's original ARM64 libraries into Android's assigned nativeLibraryDir. No device identity spoofing or anti-detection bypass is applied."
             echo
             echo "**Data path:** Bazaar and Winzy run inside this GitHub runner. Use one browser connection to avoid a second copy of the remote screen stream."
             echo
@@ -843,13 +868,17 @@ jobs:
             echo
             echo "**Target install method:** Bazaar UI only (no target APK sideload)"
             echo
-            echo "**Android image:** Official Google APIs API $ANDROID_API x86_64; ARM64 native bridge enabled; app-native-library staging workaround is recorded in diagnostics"
+            echo "**Android image:** Official Google APIs API $ANDROID_API x86_64; ARM64 native bridge status is recorded in diagnostics"
             echo
             echo "**Device:** $EMULATOR_SERIAL"
             echo
             echo "**Session:** $((SESSION_SECONDS / 60)) minutes"
+            echo
+            echo "**Tunnel:** one registered Cloudflare Quick Tunnel; no repeated Tunnelstore provisioning retries"
+            echo
+            echo "**Public self-probe:** HTTP ${HTTP_CODE:-000} (non-blocking; use the browser URL to verify external access)"
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "Cloudflare tunnel is online: $TUNNEL_URL"
+          echo "Cloudflare tunnel is registered: $TUNNEL_URL"
 
       - name: Keep emulator online, detect Bazaar install, and launch Winzy
         shell: bash
