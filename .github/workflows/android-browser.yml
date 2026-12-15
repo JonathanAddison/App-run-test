@@ -1,16 +1,8 @@
-name: Bazaar Android Emulator (Native ARM64) - Bazaar-only Winzy install and ABI verification
+name: Bazaar Android Emulator (GitHub Linux) - Bazaar-only Winzy native-library repair
 
 on:
   workflow_dispatch:
     inputs:
-      runner_label:
-        description: "Apple Silicon runner image (use macos-26 first; macos-15 is a fallback if capacity is unavailable)"
-        required: true
-        default: macos-26
-        type: choice
-        options:
-          - macos-26
-          - macos-15
       session_minutes:
         description: "How long the Android emulator should remain online (1-330 minutes)"
         required: true
@@ -51,16 +43,20 @@ concurrency:
 
 jobs:
   emulator:
-    name: Install Bazaar and expose native ARM64 Android emulator
-    runs-on: ${{ inputs.runner_label }}
-    timeout-minutes: 360
+    name: Install Bazaar and expose Android emulator (Linux x86_64 + KVM)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
 
     env:
-      ANDROID_SDK_ROOT: /Users/runner/Library/Android/sdk
-      ANDROID_HOME: /Users/runner/Library/Android/sdk
-      AVD_NAME: Bazaar_Winzy_API_36_Play_ARM64
-      ANDROID_API: "36"
-      ANDROID_SYSTEM_IMAGE: "system-images;android-36;google_apis_playstore;arm64-v8a"
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      AVD_NAME: Bazaar_Winzy_API_35_GoogleApis_X86_64
+      ANDROID_API: "35"
+      # Google APIs (not Play Store) is a rootable userdebug image with GMS Core.
+      # It retains the official x86_64 emulator ARM native bridge, while allowing
+      # ADB root to stage the app's already-installed ARM64 .so files into its
+      # nativeLibraryDir. Winzy itself is still installed only by Bazaar UI.
+      ANDROID_SYSTEM_IMAGE: "system-images;android-35;google_apis;x86_64"
       EMULATOR_SERIAL: emulator-5554
       SERVE_EMU_PORT: "3300"
       # Pin the upstream source so the locally patched browser UI is reproducible.
@@ -107,14 +103,13 @@ jobs:
           } >> "$GITHUB_ENV"
           echo "Configuration validated: Bazaar=$BAZAAR_PACKAGE_INPUT target=$TARGET_PACKAGE_INPUT duration=${SESSION_MINUTES}m"
 
-      - name: Verify Apple Silicon ARM64 host
+      - name: Check KVM acceleration
         shell: bash
         run: |
           set -euo pipefail
-          HOST_ARCH="$(uname -m)"
-          [[ "$HOST_ARCH" == "arm64" ]] || { echo "::error::Expected an Apple Silicon ARM64 host, got $HOST_ARCH."; exit 1; }
-          [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" == "1" ]] || { echo "::error::Apple Silicon capability was not detected."; exit 1; }
-          echo "Apple Silicon native ARM64 host verified: $HOST_ARCH"
+          [[ -e /dev/kvm ]] || { echo "::error::KVM is unavailable on this runner."; exit 1; }
+          sudo chmod 666 /dev/kvm || true
+          ls -l /dev/kvm
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -129,36 +124,28 @@ jobs:
           accept-android-sdk-licenses: true
           log-accepted-android-sdk-licenses: false
 
-      - name: Install macOS utilities and Cloudflare tunnel client
+      - name: Install Linux dependencies
         shell: bash
         run: |
           set -euo pipefail
-          command -v brew >/dev/null 2>&1 || { echo "::error::Homebrew is not available on this macOS runner."; exit 1; }
-          brew install coreutils jq cloudflared
-          mkdir -p "$RUNNER_TEMP/gnu-bin"
-          ln -sf "$(brew --prefix coreutils)/libexec/gnubin/timeout" "$RUNNER_TEMP/gnu-bin/timeout"
-          ln -sf "$(brew --prefix coreutils)/libexec/gnubin/realpath" "$RUNNER_TEMP/gnu-bin/realpath"
-          echo "$RUNNER_TEMP/gnu-bin" >> "$GITHUB_PATH"
-          export PATH="$RUNNER_TEMP/gnu-bin:$PATH"
-          command -v timeout >/dev/null
-          command -v realpath >/dev/null
-          command -v jq >/dev/null
-          command -v cloudflared >/dev/null
-          echo "macOS utility dependencies are ready."
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl wget unzip zip jq python3 procps psmisc git patch \
+            libpulse0 libnss3 libx11-6 libx11-xcb1 libxcb1 libxcomposite1 \
+            libxcursor1 libxi6 libxtst6 libasound2t64 libfontconfig1 \
+            libglib2.0-0t64 libdbus-1-3 libxkbcommon0 libxkbcommon-x11-0
+          sudo ldconfig
 
-      - name: Install Android API 36 Google Play ARM64 emulator packages
+      - name: Install Android emulator packages
         shell: bash
         run: |
           set -euo pipefail
           sdkmanager --install \
             "platform-tools" \
             "emulator" \
-            "platforms;android-36" \
+            "platforms;android-35" \
             "build-tools;35.0.0" \
             "$ANDROID_SYSTEM_IMAGE"
-          sdkmanager --list_installed | grep -F "$ANDROID_SYSTEM_IMAGE"
-          test -x "$ANDROID_SDK_ROOT/emulator/emulator"
-          "$ANDROID_SDK_ROOT/emulator/emulator" -accel-check
           echo "$ANDROID_SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
           echo "$ANDROID_SDK_ROOT/emulator" >> "$GITHUB_PATH"
           "$ANDROID_SDK_ROOT/emulator/emulator" -version
@@ -172,7 +159,7 @@ jobs:
             --package "$ANDROID_SYSTEM_IMAGE" --device pixel_2
           test -d "$HOME/.android/avd/${AVD_NAME}.avd"
 
-      - name: Start Android Emulator on Apple Silicon
+      - name: Start Android Emulator (GitHub Ubuntu x86_64 + KVM)
         shell: bash
         env:
           LOG_DIR: ${{ runner.temp }}/android-logs
@@ -181,7 +168,7 @@ jobs:
           mkdir -p "$LOG_DIR"
           nohup "$ANDROID_SDK_ROOT/emulator/emulator" \
             -avd "$AVD_NAME" -port 5554 -no-window -no-boot-anim \
-            -no-snapshot -gpu auto -memory 3072 -cores 3 \
+            -no-snapshot -gpu swiftshader_indirect -memory 4096 -cores 4 \
             -camera-back none -camera-front none -netdelay none -netspeed full \
             > "$LOG_DIR/emulator.log" 2>&1 &
           echo "$!" > "$RUNNER_TEMP/emulator.pid"
@@ -209,34 +196,67 @@ jobs:
           # Keep the stock AVD profile; only prevent the remote screen from sleeping.
           echo "Android boot completed with the stock AVD display profile and stay-awake enabled."
 
-      - name: Verify official Google Play components and stock build state
+      - name: Verify Google APIs image and enable root ADB for post-install native-library staging
         shell: bash
         env:
           LOG_DIR: ${{ runner.temp }}/android-logs
         run: |
           set -euo pipefail
           mkdir -p "$LOG_DIR"
-          STORE_PATH="$(adb -s "$EMULATOR_SERIAL" shell pm path com.android.vending 2>/dev/null | tr -d '\r' || true)"
           GMS_PATH="$(adb -s "$EMULATOR_SERIAL" shell pm path com.google.android.gms 2>/dev/null | tr -d '\r' || true)"
-          [[ -n "$STORE_PATH" ]] || { echo "::error::The selected image does not contain the Google Play Store package."; exit 1; }
-          [[ -n "$GMS_PATH" ]] || { echo "::error::Google Play services are missing from the selected system image."; exit 1; }
+          [[ -n "$GMS_PATH" ]] || { echo "::error::Google Play services are missing from the Google APIs image."; exit 1; }
           DEBUGGABLE="$(adb -s "$EMULATOR_SERIAL" shell getprop ro.debuggable | tr -d '\r')"
-          SECURE="$(adb -s "$EMULATOR_SERIAL" shell getprop ro.secure | tr -d '\r')"
+          BUILD_TAGS="$(adb -s "$EMULATOR_SERIAL" shell getprop ro.build.tags | tr -d '\r')"
+          [[ "$DEBUGGABLE" == "1" ]] || { echo "::error::Selected Google APIs image is not an ADB-rootable userdebug image (ro.debuggable=$DEBUGGABLE)."; exit 1; }
+          adb -s "$EMULATOR_SERIAL" root
+          timeout 45s adb -s "$EMULATOR_SERIAL" wait-for-device
+          ROOT_UID="$(adb -s "$EMULATOR_SERIAL" shell id -u | tr -d '\r')"
+          [[ "$ROOT_UID" == "0" ]] || { echo "::error::ADB root did not become uid 0; cannot apply the native-library staging workaround safely."; exit 1; }
+          BRIDGE_PROP="$(adb -s "$EMULATOR_SERIAL" shell getprop ro.dalvik.vm.native.bridge | tr -d '\r')"
+          BRIDGE_PATH="$(adb -s "$EMULATOR_SERIAL" shell 'for f in /system/lib64/libndk_translation.so /system/lib/libndk_translation.so /system_ext/lib64/libndk_translation.so /vendor/lib64/libndk_translation.so; do [ ! -f "$f" ] || { echo "$f"; break; }; done' | tr -d '\r')"
+          [[ -n "$BRIDGE_PROP" && "$BRIDGE_PROP" != "0" ]] || { echo "::error::Native bridge is disabled in this Google APIs image."; exit 1; }
+          [[ -n "$BRIDGE_PATH" ]] || { echo "::error::Native bridge property is set but its library file was not found."; exit 1; }
           {
             echo "system_image=$ANDROID_SYSTEM_IMAGE"
-            echo "google_play_store=$STORE_PATH"
+            echo "google_play_store=not included (expected for google_apis image)"
             echo "google_play_services=$GMS_PATH"
             echo "ro.debuggable=$DEBUGGABLE"
-            echo "ro.secure=$SECURE"
+            echo "ro.build.tags=$BUILD_TAGS"
+            echo "adb_root_uid=$ROOT_UID"
+            echo "ro.dalvik.vm.native.bridge=$BRIDGE_PROP"
+            echo "native_bridge_library=$BRIDGE_PATH"
             echo "build_fingerprint=$(adb -s "$EMULATOR_SERIAL" shell getprop ro.build.fingerprint | tr -d '\r')"
-            echo "build_tags=$(adb -s "$EMULATOR_SERIAL" shell getprop ro.build.tags | tr -d '\r')"
-          } | tee "$LOG_DIR/official-image-check.txt"
-          if [[ "$DEBUGGABLE" != "0" || "$SECURE" != "1" ]]; then
-            echo "::warning::The image security properties differ from the expected release-image baseline; inspect official-image-check.txt."
-          fi
-          echo "Google Play Store and Google Play services are present. No root or system-property spoofing was performed."
+          } | tee "$LOG_DIR/google-apis-root-bridge-check.txt"
+          echo "Official Google APIs userdebug image verified. Root ADB is enabled only for the installed-app native-library staging workaround; system properties and APK bytes are not changed."
 
-      - name: Inspect Android emulator and enforce native ARM64 guest ABI
+      - name: Verify and record Android ARM64 native-bridge support
+        shell: bash
+        env:
+          LOG_DIR: ${{ runner.temp }}/android-logs
+        run: |
+          set -euo pipefail
+          mkdir -p "$LOG_DIR"
+          BRIDGE_PROP="$(adb -s "$EMULATOR_SERIAL" shell getprop ro.dalvik.vm.native.bridge | tr -d '\\r')"
+          ABILIST="$(adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abilist | tr -d '\\r')"
+          PRIMARY_ABI="$(adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abi | tr -d '\\r')"
+          {
+            echo "ro.dalvik.vm.native.bridge=$BRIDGE_PROP"
+            echo "ro.product.cpu.abilist=$ABILIST"
+            echo "ro.product.cpu.abi=$PRIMARY_ABI"
+            echo "Native bridge candidates:"
+            adb -s "$EMULATOR_SERIAL" shell 'for f in /system/lib64/libndk_translation.so /system/lib/libndk_translation.so /system_ext/lib64/libndk_translation.so /vendor/lib64/libndk_translation.so /system/lib64/libhoudini.so /system/lib/libhoudini.so; do [ ! -e "$f" ] || echo "$f"; done' 2>&1
+            echo "ARM64 translation directories:"
+            adb -s "$EMULATOR_SERIAL" shell 'for d in /system/lib64/arm64 /system/lib/arm64 /system/lib64/arm64-v8a; do [ ! -d "$d" ] || echo "$d"; done' 2>&1
+          } | tee "$LOG_DIR/native-bridge-check.txt"
+          if [[ "$ABILIST" != *"arm64-v8a"* ]]; then
+            echo "::warning::The emulator does not advertise arm64-v8a. ARM64-only native apps may not be supported by this image."
+          fi
+          if [[ -z "$BRIDGE_PROP" || "$BRIDGE_PROP" == "0" ]]; then
+            echo "::warning::Android native-bridge property is empty/disabled. The emulator may not be able to run ARM64-only native libraries."
+          fi
+          echo "Native-bridge capability recorded. No ABI properties, system files, target APK bytes, or signatures are modified."
+
+      - name: Inspect Android emulator
         shell: bash
         env:
           LOG_DIR: ${{ runner.temp }}/android-logs
@@ -244,9 +264,6 @@ jobs:
           set -euo pipefail
           mkdir -p "$LOG_DIR"
           {
-            echo "Host architecture: $(uname -m)"
-            echo "Host macOS: $(sw_vers -productVersion)"
-            echo "Android SDK root: $ANDROID_SDK_ROOT"
             echo "Android version: $(adb -s "$EMULATOR_SERIAL" shell getprop ro.build.version.release | tr -d '\r')"
             echo "SDK: $(adb -s "$EMULATOR_SERIAL" shell getprop ro.build.version.sdk | tr -d '\r')"
             echo "ABIs: $(adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abilist | tr -d '\r')"
@@ -259,11 +276,6 @@ jobs:
             adb -s "$EMULATOR_SERIAL" shell wm density
             adb devices -l
           } | tee "$LOG_DIR/device-info.txt"
-          DEVICE_ABIS="$(adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abilist | tr -d '\r')"
-          PRIMARY_ABI="$(adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abi | tr -d '\r')"
-          [[ ",$DEVICE_ABIS," == *,arm64-v8a,* ]] || { echo "::error::The booted system image does not advertise arm64-v8a. Reported ABIs: $DEVICE_ABIS"; exit 1; }
-          [[ "$PRIMARY_ABI" == "arm64-v8a" ]] || { echo "::error::Expected arm64-v8a as the primary guest ABI, got $PRIMARY_ABI."; exit 1; }
-          echo "Verified native guest ABI: primary=$PRIMARY_ABI all=$DEVICE_ABIS" | tee "$LOG_DIR/guest-abi-check.txt"
 
       - name: Start persistent Android crash-log capture
         shell: bash
@@ -275,7 +287,7 @@ jobs:
           adb -s "$EMULATOR_SERIAL" logcat -c || true
           # Keep the full Android log stream on the GitHub runner while the user
           # installs/opens apps inside Bazaar. No second phone or local adb is used.
-          nohup adb -s "$EMULATOR_SERIAL" logcat -b all -v threadtime \
+          setsid adb -s "$EMULATOR_SERIAL" logcat -b all -v threadtime \
             > "$LOG_DIR/live-logcat.txt" 2>&1 &
           echo "$!" > "$RUNNER_TEMP/logcat.pid"
           sleep 2
@@ -300,7 +312,7 @@ jobs:
             *) echo "::error::APK path resolves outside the checked-out repository."; exit 1 ;;
           esac
           unzip -tq "$APK_REAL" >/dev/null || { echo "::error::The selected APK is not a valid ZIP/APK file."; exit 1; }
-          AAPT="$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt"
+          AAPT="$(find "$ANDROID_SDK_ROOT/build-tools" -maxdepth 2 -type f -name aapt -perm -111 | sort -V | tail -n 1)"
           [[ -x "$AAPT" ]] || { echo "::error::aapt was not found."; exit 1; }
           "$AAPT" dump badging "$APK_REAL" > "$LOG_DIR/apk-badging.txt"
           python3 - "$APK_REAL" "$LOG_DIR/apk-badging.txt" "$BAZAAR_PACKAGE_INPUT" "$BAZAAR_ACTIVITY_INPUT" "$TARGET_PACKAGE_INPUT" "$TARGET_ACTIVITY_INPUT" "$GITHUB_ENV" "$GITHUB_OUTPUT" "$LOG_DIR/apk-inspection.txt" <<'PY'
@@ -727,7 +739,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$LOG_DIR"
           cd "$SERVE_EMU_SOURCE"
-          nohup bun run packages/serve-emu/src/cli.ts \
+          setsid bun run packages/serve-emu/src/cli.ts \
             --host 0.0.0.0 \
             --port "$SERVE_EMU_PORT" \
             --token "$SERVE_EMU_TOKEN" \
@@ -751,12 +763,15 @@ jobs:
           [[ "$READY" == 1 ]] || { echo "::error::serve-emu health check failed."; tail -n 160 "$LOG_DIR/serve-emu.log" || true; exit 1; }
           echo "serve-emu is ready."
 
-      - name: Resolve native macOS cloudflared binary
+      - name: Install cloudflared
         shell: bash
         run: |
           set -euo pipefail
-          BIN="$(command -v cloudflared)"
-          [[ -x "$BIN" ]] || { echo "::error::cloudflared was not installed for this Apple Silicon host."; exit 1; }
+          BIN="$RUNNER_TEMP/cloudflared"
+          curl --fail --location --retry 5 --retry-all-errors --retry-delay 3 \
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" \
+            --output "$BIN"
+          chmod +x "$BIN"
           "$BIN" --version
           echo "CLOUDFLARED=$BIN" >> "$GITHUB_ENV"
 
@@ -773,7 +788,7 @@ jobs:
           for ATTEMPT in 1 2 3 4 5; do
             echo "Starting Cloudflare Quick Tunnel attempt $ATTEMPT/5..."
             : > "$LOG_DIR/cloudflared.log"
-            nohup "$CLOUDFLARED" tunnel --no-autoupdate \
+            setsid "$CLOUDFLARED" tunnel --no-autoupdate \
               --url "http://127.0.0.1:${SERVE_EMU_PORT}" \
               > "$LOG_DIR/cloudflared.log" 2>&1 &
             PID=$!
@@ -792,6 +807,7 @@ jobs:
             fi
             echo "Tunnel attempt $ATTEMPT failed."
             tail -n 80 "$LOG_DIR/cloudflared.log" || true
+            kill -- "-$PID" 2>/dev/null || true
             kill "$PID" 2>/dev/null || true
             TUNNEL_URL=""
             (( ATTEMPT == 5 )) || sleep 20
@@ -803,11 +819,9 @@ jobs:
             echo
             echo "**Status:** Online"
             echo
-            echo "**Host:** GitHub-hosted Apple Silicon macOS 15"
+            echo "**Android image:** Official Google APIs API $ANDROID_API x86_64 userdebug image (Google Play Store app is not included; GMS Core is present)"
             echo
-            echo "**Android image:** Official Google Play ARM64 system image (API $ANDROID_API), unmodified and non-rooted"
-            echo
-            echo "**Integrity note:** This is an official, non-rooted emulator. No device identity spoofing or anti-detection bypass is applied."
+            echo "**Integrity note:** The stock system image and installed target APK are not patched or re-signed. ADB root is used only after Bazaar installs Winzy, to extract the app's own signed ARM64 libraries into its Android-assigned nativeLibraryDir. No device identity spoofing or anti-detection bypass is applied."
             echo
             echo "**Data path:** Bazaar and Winzy run inside this GitHub runner. Use one browser connection to avoid a second copy of the remote screen stream."
             echo
@@ -829,7 +843,7 @@ jobs:
             echo
             echo "**Target install method:** Bazaar UI only (no target APK sideload)"
             echo
-            echo "**Android image:** API $ANDROID_API official Google Play arm64-v8a (native ARM64 guest on Apple Silicon)"
+            echo "**Android image:** Official Google APIs API $ANDROID_API x86_64; ARM64 native bridge enabled; app-native-library staging workaround is recorded in diagnostics"
             echo
             echo "**Device:** $EMULATOR_SERIAL"
             echo
@@ -869,29 +883,15 @@ jobs:
                 printf '%s\n' "$TARGET_PATHS" | tee "$LOG_DIR/target-installed-apk-paths.txt"
                 adb -s "$EMULATOR_SERIAL" shell dumpsys package "$APP_PACKAGE" > "$LOG_DIR/target-package.txt" 2>&1 || true
                 adb -s "$EMULATOR_SERIAL" shell pm list packages -i | grep -F "$APP_PACKAGE" > "$LOG_DIR/target-install-source.txt" 2>&1 || true
-                DEVICE_PRIMARY_ABI="$(adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abi | tr -d '\r')"
-                APP_PRIMARY_ABI="$(grep -m1 -oE 'primaryCpuAbi=[^[:space:]]+' "$LOG_DIR/target-package.txt" | cut -d= -f2 || true)"
-                APP_NATIVE_LIB_DIR="$(grep -m1 -oE 'nativeLibraryDir=[^,[:space:]]+' "$LOG_DIR/target-package.txt" | cut -d= -f2 || true)"
-                {
-                  echo "device_primary_abi=$DEVICE_PRIMARY_ABI"
-                  echo "app_primary_cpu_abi=${APP_PRIMARY_ABI:-not-reported}"
-                  echo "app_native_library_dir=${APP_NATIVE_LIB_DIR:-not-reported}"
-                } | tee "$LOG_DIR/target-package-abi-check.txt"
-                if [[ "$DEVICE_PRIMARY_ABI" != "arm64-v8a" || "$APP_PRIMARY_ABI" != "arm64-v8a" ]]; then
-                  echo "::warning::Winzy or the Android guest is not assigned the expected arm64-v8a primary ABI. Inspect target-package-abi-check.txt before interpreting a native-library failure."
-                fi
-                if ! grep -Fq "installer=$BAZAAR_PACKAGE" "$LOG_DIR/target-install-source.txt"; then
-                  echo "::error::Target package exists, but Android does not report Bazaar as its installer. Refusing to launch it under the Bazaar-only policy."
-                  printf '\nExpected installer=%s; observed installer is missing or different.\n' "$BAZAAR_PACKAGE" >> "$LOG_DIR/target-install-source.txt"
-                  echo "Target package was not launched because its install source could not be verified." | tee "$LOG_DIR/target-install-launch-status.txt"
-                  exit 1
-                fi
                 adb -s "$EMULATOR_SERIAL" shell cmd package resolve-activity --brief "$APP_PACKAGE" > "$LOG_DIR/target-resolved-launcher.txt" 2>&1 || true
                 adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abilist > "$LOG_DIR/target-device-abilist.txt" 2>&1 || true
                 adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abi > "$LOG_DIR/target-device-primary-abi.txt" 2>&1 || true
 
-                # Pull only the installed APK split files for read-only ZIP inspection.
-                # This does not install, modify, or re-sign the target application.
+                # Pull the already-installed split APKs for ZIP inspection. Their bytes
+                # and signatures remain untouched. After inspection, the exact ARM64 .so
+                # payloads are staged into Android's assigned nativeLibraryDir so the
+                # legacy SoLoader ApplicationSoSource can find them before its buggy
+                # DirectApkSoSource ABI fallback is consulted.
                 INSPECT_DIR="$RUNNER_TEMP/target-apk-inspection"
                 rm -rf "$INSPECT_DIR"
                 mkdir -p "$INSPECT_DIR"
@@ -929,12 +929,111 @@ jobs:
                   lines.append(f'  {lib}')
           found = {abi for abi, libs in libraries.items() if 'libreactnative.so' in libs}
           lines.append('libreactnative.so ABI(s): ' + (', '.join(sorted(found)) if found else 'NOT PRESENT in any pulled split'))
-          lines.append('arm64-v8a libreactnative.so (expected device ABI): ' + ('YES' if 'arm64-v8a' in found else 'NO'))
           lines.append('x86_64 libreactnative.so: ' + ('YES' if 'x86_64' in found else 'NO'))
+          lines.append('arm64-v8a libreactnative.so: ' + ('YES' if 'arm64-v8a' in found else 'NO'))
           report.write_text('\n'.join(lines) + '\n', encoding='utf-8')
           print(report.read_text(encoding='utf-8'))
           PY
-                rm -rf "$INSPECT_DIR"
+
+                # Confirm Bazaar is the installer before touching the app's library directory.
+                INSTALLER_LINE="$(adb -s "$EMULATOR_SERIAL" shell pm list packages -i | tr -d '\r' | grep -F "package:$APP_PACKAGE " | head -n 1 || true)"
+                printf '%s\n' "$INSTALLER_LINE" > "$LOG_DIR/target-install-source-verified.txt"
+                if [[ "$INSTALLER_LINE" != *"installer=com.farsitel.bazaar"* ]]; then
+                  echo "::error::Refusing native-library staging because $APP_PACKAGE was not reported as installed by com.farsitel.bazaar."
+                  exit 1
+                fi
+
+                # SoLoader 0.12.x may search DirectApkSoSource with x86_64 even though
+                # PackageManager assigned the app's ARM64 split. The first SoLoader
+                # source is ApplicationSoSource rooted at nativeLibraryDir. Extracting
+                # the exact signed ARM64 .so payloads already present in Bazaar-installed
+                # split APKs into that Android-assigned directory makes the first source
+                # complete, equivalent to extractNativeLibs packaging. No APK is changed.
+                NATIVE_LIBRARY_DIR="$(grep -oE 'nativeLibraryDir=[^ ,]+' "$LOG_DIR/target-package.txt" | head -n 1 | cut -d= -f2- || true)"
+                if [[ -z "$NATIVE_LIBRARY_DIR" ]]; then
+                  NATIVE_LIBRARY_DIR="$(grep -oE 'legacyNativeLibraryDir=[^ ,]+' "$LOG_DIR/target-package.txt" | head -n 1 | cut -d= -f2- || true)"
+                fi
+                PRIMARY_CPU_ABI="$(grep -oE 'primaryCpuAbi=[^ ,]+' "$LOG_DIR/target-package.txt" | head -n 1 | cut -d= -f2- || true)"
+                if [[ -z "$NATIVE_LIBRARY_DIR" || "$NATIVE_LIBRARY_DIR" != /data/app/*/lib/* ]]; then
+                  echo "::error::Could not safely resolve Android's app-native library directory from dumpsys package."
+                  grep -iE 'nativeLibraryDir|legacyNativeLibraryDir|primaryCpuAbi' "$LOG_DIR/target-package.txt" | head -n 30 || true
+                  exit 1
+                fi
+                if [[ "$PRIMARY_CPU_ABI" != "arm64-v8a" ]]; then
+                  echo "::error::Winzy's installed primaryCpuAbi is '$PRIMARY_CPU_ABI', not arm64-v8a; refusing to stage the wrong ABI."
+                  exit 1
+                fi
+
+                EXTRACT_DIR="$RUNNER_TEMP/winzy-arm64-native-libs"
+                rm -rf "$EXTRACT_DIR"
+                mkdir -p "$EXTRACT_DIR"
+                python3 - "$INSPECT_DIR" "$EXTRACT_DIR" "$LOG_DIR/target-native-library-staging.txt" <<'PYLIBS'
+          import hashlib, pathlib, sys, zipfile
+          apk_root, out_root, report_path = map(pathlib.Path, sys.argv[1:4])
+          out_root.mkdir(parents=True, exist_ok=True)
+          found = {}
+          apk_count = 0
+          for apk in sorted(apk_root.glob('*.apk')):
+              apk_count += 1
+              with zipfile.ZipFile(apk) as zf:
+                  for member in zf.namelist():
+                      if not member.startswith('lib/arm64-v8a/') or not member.endswith('.so'):
+                          continue
+                      parts = member.split('/')
+                      if len(parts) != 3:
+                          continue
+                      name = parts[-1]
+                      payload = zf.read(member)
+                      # Require a 64-bit AArch64 ELF shared object, not just an .so name.
+                      if len(payload) < 20 or payload[:4] != b'\x7fELF' or payload[4] != 2 or payload[5] != 1:
+                          raise SystemExit(f'{member} is not a little-endian ELF64 shared object.')
+                      machine = int.from_bytes(payload[18:20], 'little')
+                      if machine != 183:
+                          raise SystemExit(f'{member} has ELF e_machine={machine}, expected AArch64 (183).')
+                      digest = hashlib.sha256(payload).hexdigest()
+                      previous = found.get(name)
+                      if previous and previous[0] != digest:
+                          raise SystemExit(f'Conflicting ARM64 library payloads named {name!r} were found in separate splits.')
+                      if not previous:
+                          (out_root / name).write_bytes(payload)
+                          found[name] = (digest, apk.name, member, len(payload))
+          lines = [f'Installed APK files inspected: {apk_count}', f'ARM64 native libraries extracted: {len(found)}']
+          for name, (digest, apk, member, size) in sorted(found.items()):
+              lines.append(f'{name} | {size} bytes | sha256={digest} | source={apk}:{member}')
+          lines.append('libreactnative.so present: ' + ('YES' if 'libreactnative.so' in found else 'NO'))
+          report_path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+          print(report_path.read_text(encoding='utf-8'))
+          if not found:
+              raise SystemExit('No lib/arm64-v8a/*.so files were found in the Bazaar-installed APK splits.')
+          if 'libreactnative.so' not in found:
+              raise SystemExit('The Bazaar-installed Winzy splits do not contain libreactnative.so for arm64-v8a; staging cannot repair a missing payload.')
+          PYLIBS
+                LIB_COUNT="$(find "$EXTRACT_DIR" -maxdepth 1 -type f -name '*.so' | wc -l | tr -d ' ')"
+                (( LIB_COUNT > 0 )) || { echo "::error::No ARM64 native libraries were extracted from the installed split APKs."; exit 1; }
+                adb -s "$EMULATOR_SERIAL" shell mkdir -p "$NATIVE_LIBRARY_DIR"
+                while IFS= read -r -d '' LIB_PATH; do
+                  adb -s "$EMULATOR_SERIAL" push "$LIB_PATH" "$NATIVE_LIBRARY_DIR/$(basename "$LIB_PATH")" >> "$LOG_DIR/target-native-library-staging.txt" 2>&1
+                done < <(find "$EXTRACT_DIR" -maxdepth 1 -type f -name '*.so' -print0)
+                adb -s "$EMULATOR_SERIAL" shell "chmod 755 '$NATIVE_LIBRARY_DIR'/*.so"
+                adb -s "$EMULATOR_SERIAL" shell restorecon -RF "$NATIVE_LIBRARY_DIR"
+                adb -s "$EMULATOR_SERIAL" shell sync
+                adb -s "$EMULATOR_SERIAL" shell "test -s '$NATIVE_LIBRARY_DIR/libreactnative.so'"
+                adb -s "$EMULATOR_SERIAL" pull "$NATIVE_LIBRARY_DIR/libreactnative.so" "$RUNNER_TEMP/libreactnative-staged.so" >> "$LOG_DIR/target-native-library-staging.txt" 2>&1
+                STAGED_SHA256="$(sha256sum "$RUNNER_TEMP/libreactnative-staged.so" | awk '{print $1}')"
+                SOURCE_SHA256="$(sha256sum "$EXTRACT_DIR/libreactnative.so" | awk '{print $1}')"
+                [[ "$STAGED_SHA256" == "$SOURCE_SHA256" ]] || { echo "::error::Staged libreactnative.so does not match the Bazaar-installed split payload."; exit 1; }
+                {
+                  echo "staging_status=success"
+                  echo "primaryCpuAbi=$PRIMARY_CPU_ABI"
+                  echo "nativeLibraryDir=$NATIVE_LIBRARY_DIR"
+                  echo "libraries_staged=$LIB_COUNT"
+                  echo "libreactnative_source_sha256=$SOURCE_SHA256"
+                  echo "libreactnative_staged_sha256=$STAGED_SHA256"
+                  echo "root_uid=$(adb -s "$EMULATOR_SERIAL" shell id -u | tr -d '\r')"
+                  adb -s "$EMULATOR_SERIAL" shell "ls -lZ '$NATIVE_LIBRARY_DIR'" 2>&1
+                } >> "$LOG_DIR/target-native-library-staging.txt"
+                cp "$LOG_DIR/target-native-library-staging.txt" "$LOG_DIR/target-native-library-staging-final.txt"
+                rm -rf "$INSPECT_DIR" "$EXTRACT_DIR"
 
                 # Use the resolved launcher unless the caller supplied an exact override.
                 TARGET_COMPONENT=""
@@ -967,12 +1066,13 @@ jobs:
                 if grep -q 'com.facebook.soloader.*couldn.t find DSO to load: libreactnative.so' "$LOG_DIR/target-crash-after-launch.txt" "$LOG_DIR/live-logcat.txt" 2>/dev/null; then
                   cat > "$LOG_DIR/target-root-cause.txt" <<'EOF'
           Winzy launched from a Bazaar-installed package but crashed while React Native tried to load libreactnative.so.
-          This workflow uses a native ARM64 Apple Silicon host and an official Google Play arm64-v8a guest; x86_64-to-ARM native translation is not part of this run.
-          Compare target-package-abi-check.txt, target-native-libraries.txt, target-device-abilist.txt, and target-crash-after-launch.txt.
-          If app_primary_cpu_abi is not arm64-v8a, inspect PackageManager ABI assignment and the installed split set.
-          If app_primary_cpu_abi is arm64-v8a and libreactnative.so is present in arm64-v8a, this is no longer the prior x86_64 device-ABI mismatch. A Winzy-side SoLoader/split-resolution defect or another native dependency problem remains possible.
-          SoLoader v0.13.0 documents a fix to search the APK directory for the ABI the app was installed for first and to detect ABI using ApplicationInfo.primaryCpuAbi; only Winzy's developer can update the app's bundled loader.
-          The workflow does not patch, re-sign, sideload, or spoof the target app.
+          This workflow now verifies Bazaar as the installer, extracts the original arm64-v8a .so payloads from the installed split APKs, and stages those exact files into Android's assigned nativeLibraryDir before launching Winzy.
+          This avoids SoLoader's incorrect x86_64 DirectApkSoSource fallback by satisfying the earlier ApplicationSoSource directory.
+          Compare target-native-libraries.txt and target-native-library-staging.txt with target-package.txt and native-bridge-check.txt.
+          If libreactnative.so is absent from the installed ARM64 split, the Bazaar delivery is missing the required library and this runtime workaround cannot repair it.
+          If staging succeeded but Android reports dlopen/NativeBridge errors, the native bridge or one of the packaged library dependencies is incompatible with this image.
+          If the same SoLoader DSO-not-found error remains despite the file being present in nativeLibraryDir, the exact source ordering or SELinux/linker namespace needs review; use the captured logs rather than changing ABI identity properties.
+          The workflow does not change target APK bytes, signatures, ABI identity properties, or installer source, and never sideloads Winzy.
           EOF
                   echo "::warning::Winzy reproduced the libreactnative.so failure. Native-library/ABI evidence has been saved."
                 elif grep -Eiq 'FATAL EXCEPTION|AndroidRuntime' "$LOG_DIR/target-crash-after-launch.txt"; then
@@ -1007,8 +1107,10 @@ jobs:
           mkdir -p "$LOG_DIR"
           timeout 30s adb devices -l > "$LOG_DIR/adb-devices.txt" 2>&1
           timeout 30s adb -s "$EMULATOR_SERIAL" shell getprop > "$LOG_DIR/android-properties.txt" 2>&1
-          timeout 30s adb -s "$EMULATOR_SERIAL" shell pm path com.android.vending > "$LOG_DIR/google-play-store-path.txt" 2>&1
-          timeout 30s adb -s "$EMULATOR_SERIAL" shell pm path com.google.android.gms > "$LOG_DIR/google-play-services-path.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell pm path com.android.vending > "$LOG_DIR/google-play-store-path.txt" 2>&1 || true
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell pm path com.google.android.gms > "$LOG_DIR/google-play-services-path.txt" 2>&1 || true
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell id > "$LOG_DIR/adb-shell-identity.txt" 2>&1 || true
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell getprop ro.debuggable > "$LOG_DIR/adb-root-debuggable.txt" 2>&1 || true
           timeout 30s adb -s "$EMULATOR_SERIAL" shell pm list packages -3 -f > "$LOG_DIR/installed-third-party-packages.txt" 2>&1
           timeout 30s adb -s "$EMULATOR_SERIAL" shell dumpsys activity activities > "$LOG_DIR/activity-info.txt" 2>&1
           timeout 30s adb -s "$EMULATOR_SERIAL" shell dumpsys activity top > "$LOG_DIR/foreground-activity.txt" 2>&1
@@ -1048,6 +1150,8 @@ jobs:
           done < "$LOG_DIR/third-party-package-names.txt"
           timeout 30s adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abilist > "$LOG_DIR/final-device-abilist.txt" 2>&1
           timeout 30s adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abi > "$LOG_DIR/final-device-primary-abi.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell getprop ro.dalvik.vm.native.bridge > "$LOG_DIR/final-native-bridge-property.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell 'ls -l /system/lib64/libndk_translation.so /system/lib/libndk_translation.so /system/lib64/libhoudini.so /system/lib/libhoudini.so 2>&1 || true' > "$LOG_DIR/final-native-bridge-files.txt" 2>&1
           [[ -f "$RUNNER_TEMP/serve-emu-health.json" ]] && cp "$RUNNER_TEMP/serve-emu-health.json" "$LOG_DIR/serve-emu-health.json"
           [[ -f "$RUNNER_TEMP/tunnel-health.json" ]] && cp "$RUNNER_TEMP/tunnel-health.json" "$LOG_DIR/tunnel-health.json"
           python3 - "$SERVE_EMU_TOKEN" "$LOG_DIR" <<'PY'
@@ -1065,17 +1169,13 @@ jobs:
                       path.write_text(data.replace(token, '[REDACTED]'), encoding='utf-8')
           print('Diagnostic token redaction completed.')
           PY
-          python3 - "$LOG_DIR" <<'PYLIST'
-          import pathlib, sys
-          for path in sorted(pathlib.Path(sys.argv[1]).iterdir()):
-              if path.is_file(): print(path.name)
-          PYLIST
+          find "$LOG_DIR" -maxdepth 1 -type f -printf '%f\n' | sort
 
       - name: Upload diagnostic logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bazaar-winzy-api36-native-arm64-diagnostics-${{ github.run_number }}
+          name: bazaar-winzy-api35-native-library-repair-diagnostics-${{ github.run_number }}
           path: ${{ runner.temp }}/android-logs/
           if-no-files-found: warn
           retention-days: 7
@@ -1089,7 +1189,7 @@ jobs:
             [[ -f "$FILE" ]] || continue
             PID="$(cat "$FILE")"
             [[ "$PID" =~ ^[0-9]+$ ]] || continue
-            pkill -TERM -P "$PID" 2>/dev/null || true
+            kill -TERM -- "-$PID" 2>/dev/null || true
             kill -TERM "$PID" 2>/dev/null || true
           done
           adb emu kill || true
