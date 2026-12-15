@@ -1,8 +1,16 @@
-name: Bazaar Android Emulator (Linux KVM) - Bazaar-only Winzy install and ARM bridge diagnostics
+name: Bazaar Android Emulator (Native ARM64) - Bazaar-only Winzy install and ABI verification
 
 on:
   workflow_dispatch:
     inputs:
+      runner_label:
+        description: "Apple Silicon runner image (use macos-26 first; macos-15 is a fallback if capacity is unavailable)"
+        required: true
+        default: macos-26
+        type: choice
+        options:
+          - macos-26
+          - macos-15
       session_minutes:
         description: "How long the Android emulator should remain online (1-330 minutes)"
         required: true
@@ -43,18 +51,16 @@ concurrency:
 
 jobs:
   emulator:
-    name: Install Bazaar and expose Android emulator (Linux x86_64 + KVM)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 350
+    name: Install Bazaar and expose native ARM64 Android emulator
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: 360
 
     env:
-      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-      ANDROID_HOME: /usr/local/lib/android/sdk
-      AVD_NAME: Bazaar_Winzy_API_36_Play_X86_64
+      ANDROID_SDK_ROOT: /Users/runner/Library/Android/sdk
+      ANDROID_HOME: /Users/runner/Library/Android/sdk
+      AVD_NAME: Bazaar_Winzy_API_36_Play_ARM64
       ANDROID_API: "36"
-      # Google Play x86_64 images include Android ARM native-bridge support;
-      # the host-side emulator itself remains x86_64 and uses KVM.
-      ANDROID_SYSTEM_IMAGE: "system-images;android-36;google_apis_playstore;x86_64"
+      ANDROID_SYSTEM_IMAGE: "system-images;android-36;google_apis_playstore;arm64-v8a"
       EMULATOR_SERIAL: emulator-5554
       SERVE_EMU_PORT: "3300"
       # Pin the upstream source so the locally patched browser UI is reproducible.
@@ -101,13 +107,14 @@ jobs:
           } >> "$GITHUB_ENV"
           echo "Configuration validated: Bazaar=$BAZAAR_PACKAGE_INPUT target=$TARGET_PACKAGE_INPUT duration=${SESSION_MINUTES}m"
 
-      - name: Check KVM acceleration
+      - name: Verify Apple Silicon ARM64 host
         shell: bash
         run: |
           set -euo pipefail
-          [[ -e /dev/kvm ]] || { echo "::error::KVM is unavailable on this runner."; exit 1; }
-          sudo chmod 666 /dev/kvm || true
-          ls -l /dev/kvm
+          HOST_ARCH="$(uname -m)"
+          [[ "$HOST_ARCH" == "arm64" ]] || { echo "::error::Expected an Apple Silicon ARM64 host, got $HOST_ARCH."; exit 1; }
+          [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" == "1" ]] || { echo "::error::Apple Silicon capability was not detected."; exit 1; }
+          echo "Apple Silicon native ARM64 host verified: $HOST_ARCH"
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -122,19 +129,24 @@ jobs:
           accept-android-sdk-licenses: true
           log-accepted-android-sdk-licenses: false
 
-      - name: Install Linux dependencies
+      - name: Install macOS utilities and Cloudflare tunnel client
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            ca-certificates curl wget unzip zip jq python3 procps psmisc git patch \
-            libpulse0 libnss3 libx11-6 libx11-xcb1 libxcb1 libxcomposite1 \
-            libxcursor1 libxi6 libxtst6 libasound2t64 libfontconfig1 \
-            libglib2.0-0t64 libdbus-1-3 libxkbcommon0 libxkbcommon-x11-0
-          sudo ldconfig
+          command -v brew >/dev/null 2>&1 || { echo "::error::Homebrew is not available on this macOS runner."; exit 1; }
+          brew install coreutils jq cloudflared
+          mkdir -p "$RUNNER_TEMP/gnu-bin"
+          ln -sf "$(brew --prefix coreutils)/libexec/gnubin/timeout" "$RUNNER_TEMP/gnu-bin/timeout"
+          ln -sf "$(brew --prefix coreutils)/libexec/gnubin/realpath" "$RUNNER_TEMP/gnu-bin/realpath"
+          echo "$RUNNER_TEMP/gnu-bin" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/gnu-bin:$PATH"
+          command -v timeout >/dev/null
+          command -v realpath >/dev/null
+          command -v jq >/dev/null
+          command -v cloudflared >/dev/null
+          echo "macOS utility dependencies are ready."
 
-      - name: Install Android emulator packages
+      - name: Install Android API 36 Google Play ARM64 emulator packages
         shell: bash
         run: |
           set -euo pipefail
@@ -144,6 +156,9 @@ jobs:
             "platforms;android-36" \
             "build-tools;35.0.0" \
             "$ANDROID_SYSTEM_IMAGE"
+          sdkmanager --list_installed | grep -F "$ANDROID_SYSTEM_IMAGE"
+          test -x "$ANDROID_SDK_ROOT/emulator/emulator"
+          "$ANDROID_SDK_ROOT/emulator/emulator" -accel-check
           echo "$ANDROID_SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
           echo "$ANDROID_SDK_ROOT/emulator" >> "$GITHUB_PATH"
           "$ANDROID_SDK_ROOT/emulator/emulator" -version
@@ -157,7 +172,7 @@ jobs:
             --package "$ANDROID_SYSTEM_IMAGE" --device pixel_2
           test -d "$HOME/.android/avd/${AVD_NAME}.avd"
 
-      - name: Start Android Emulator (KVM accelerated x86_64 guest)
+      - name: Start Android Emulator on Apple Silicon
         shell: bash
         env:
           LOG_DIR: ${{ runner.temp }}/android-logs
@@ -166,7 +181,7 @@ jobs:
           mkdir -p "$LOG_DIR"
           nohup "$ANDROID_SDK_ROOT/emulator/emulator" \
             -avd "$AVD_NAME" -port 5554 -no-window -no-boot-anim \
-            -no-snapshot -gpu swiftshader_indirect -memory 4096 -cores 4 \
+            -no-snapshot -gpu auto -memory 3072 -cores 3 \
             -camera-back none -camera-front none -netdelay none -netspeed full \
             > "$LOG_DIR/emulator.log" 2>&1 &
           echo "$!" > "$RUNNER_TEMP/emulator.pid"
@@ -221,34 +236,7 @@ jobs:
           fi
           echo "Google Play Store and Google Play services are present. No root or system-property spoofing was performed."
 
-      - name: Verify and record Android ARM64 native-bridge support
-        shell: bash
-        env:
-          LOG_DIR: ${{ runner.temp }}/android-logs
-        run: |
-          set -euo pipefail
-          mkdir -p "$LOG_DIR"
-          BRIDGE_PROP="$(adb -s "$EMULATOR_SERIAL" shell getprop ro.dalvik.vm.native.bridge | tr -d '\\r')"
-          ABILIST="$(adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abilist | tr -d '\\r')"
-          PRIMARY_ABI="$(adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abi | tr -d '\\r')"
-          {
-            echo "ro.dalvik.vm.native.bridge=$BRIDGE_PROP"
-            echo "ro.product.cpu.abilist=$ABILIST"
-            echo "ro.product.cpu.abi=$PRIMARY_ABI"
-            echo "Native bridge candidates:"
-            adb -s "$EMULATOR_SERIAL" shell 'for f in /system/lib64/libndk_translation.so /system/lib/libndk_translation.so /system/lib64/libhoudini.so /system/lib/libhoudini.so; do [ ! -e "$f" ] || echo "$f"; done' 2>&1
-            echo "ARM64 translation directories:"
-            adb -s "$EMULATOR_SERIAL" shell 'for d in /system/lib64/arm64 /system/lib/arm64 /system/lib64/arm64-v8a; do [ ! -d "$d" ] || echo "$d"; done' 2>&1
-          } | tee "$LOG_DIR/native-bridge-check.txt"
-          if [[ "$ABILIST" != *"arm64-v8a"* ]]; then
-            echo "::warning::The emulator does not advertise arm64-v8a. ARM64-only native apps may not be supported by this image."
-          fi
-          if [[ -z "$BRIDGE_PROP" || "$BRIDGE_PROP" == "0" ]]; then
-            echo "::warning::Android native-bridge property is empty/disabled. The emulator may not be able to run ARM64-only native libraries."
-          fi
-          echo "Native-bridge capability recorded. No ABI properties or system files were modified."
-
-      - name: Inspect Android emulator
+      - name: Inspect Android emulator and enforce native ARM64 guest ABI
         shell: bash
         env:
           LOG_DIR: ${{ runner.temp }}/android-logs
@@ -256,6 +244,9 @@ jobs:
           set -euo pipefail
           mkdir -p "$LOG_DIR"
           {
+            echo "Host architecture: $(uname -m)"
+            echo "Host macOS: $(sw_vers -productVersion)"
+            echo "Android SDK root: $ANDROID_SDK_ROOT"
             echo "Android version: $(adb -s "$EMULATOR_SERIAL" shell getprop ro.build.version.release | tr -d '\r')"
             echo "SDK: $(adb -s "$EMULATOR_SERIAL" shell getprop ro.build.version.sdk | tr -d '\r')"
             echo "ABIs: $(adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abilist | tr -d '\r')"
@@ -268,6 +259,11 @@ jobs:
             adb -s "$EMULATOR_SERIAL" shell wm density
             adb devices -l
           } | tee "$LOG_DIR/device-info.txt"
+          DEVICE_ABIS="$(adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abilist | tr -d '\r')"
+          PRIMARY_ABI="$(adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abi | tr -d '\r')"
+          [[ ",$DEVICE_ABIS," == *,arm64-v8a,* ]] || { echo "::error::The booted system image does not advertise arm64-v8a. Reported ABIs: $DEVICE_ABIS"; exit 1; }
+          [[ "$PRIMARY_ABI" == "arm64-v8a" ]] || { echo "::error::Expected arm64-v8a as the primary guest ABI, got $PRIMARY_ABI."; exit 1; }
+          echo "Verified native guest ABI: primary=$PRIMARY_ABI all=$DEVICE_ABIS" | tee "$LOG_DIR/guest-abi-check.txt"
 
       - name: Start persistent Android crash-log capture
         shell: bash
@@ -279,7 +275,7 @@ jobs:
           adb -s "$EMULATOR_SERIAL" logcat -c || true
           # Keep the full Android log stream on the GitHub runner while the user
           # installs/opens apps inside Bazaar. No second phone or local adb is used.
-          setsid adb -s "$EMULATOR_SERIAL" logcat -b all -v threadtime \
+          nohup adb -s "$EMULATOR_SERIAL" logcat -b all -v threadtime \
             > "$LOG_DIR/live-logcat.txt" 2>&1 &
           echo "$!" > "$RUNNER_TEMP/logcat.pid"
           sleep 2
@@ -304,7 +300,7 @@ jobs:
             *) echo "::error::APK path resolves outside the checked-out repository."; exit 1 ;;
           esac
           unzip -tq "$APK_REAL" >/dev/null || { echo "::error::The selected APK is not a valid ZIP/APK file."; exit 1; }
-          AAPT="$(find "$ANDROID_SDK_ROOT/build-tools" -maxdepth 2 -type f -name aapt -perm -111 | sort -V | tail -n 1)"
+          AAPT="$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt"
           [[ -x "$AAPT" ]] || { echo "::error::aapt was not found."; exit 1; }
           "$AAPT" dump badging "$APK_REAL" > "$LOG_DIR/apk-badging.txt"
           python3 - "$APK_REAL" "$LOG_DIR/apk-badging.txt" "$BAZAAR_PACKAGE_INPUT" "$BAZAAR_ACTIVITY_INPUT" "$TARGET_PACKAGE_INPUT" "$TARGET_ACTIVITY_INPUT" "$GITHUB_ENV" "$GITHUB_OUTPUT" "$LOG_DIR/apk-inspection.txt" <<'PY'
@@ -731,7 +727,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$LOG_DIR"
           cd "$SERVE_EMU_SOURCE"
-          setsid bun run packages/serve-emu/src/cli.ts \
+          nohup bun run packages/serve-emu/src/cli.ts \
             --host 0.0.0.0 \
             --port "$SERVE_EMU_PORT" \
             --token "$SERVE_EMU_TOKEN" \
@@ -755,15 +751,12 @@ jobs:
           [[ "$READY" == 1 ]] || { echo "::error::serve-emu health check failed."; tail -n 160 "$LOG_DIR/serve-emu.log" || true; exit 1; }
           echo "serve-emu is ready."
 
-      - name: Install cloudflared
+      - name: Resolve native macOS cloudflared binary
         shell: bash
         run: |
           set -euo pipefail
-          BIN="$RUNNER_TEMP/cloudflared"
-          curl --fail --location --retry 5 --retry-all-errors --retry-delay 3 \
-            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" \
-            --output "$BIN"
-          chmod +x "$BIN"
+          BIN="$(command -v cloudflared)"
+          [[ -x "$BIN" ]] || { echo "::error::cloudflared was not installed for this Apple Silicon host."; exit 1; }
           "$BIN" --version
           echo "CLOUDFLARED=$BIN" >> "$GITHUB_ENV"
 
@@ -780,7 +773,7 @@ jobs:
           for ATTEMPT in 1 2 3 4 5; do
             echo "Starting Cloudflare Quick Tunnel attempt $ATTEMPT/5..."
             : > "$LOG_DIR/cloudflared.log"
-            setsid "$CLOUDFLARED" tunnel --no-autoupdate \
+            nohup "$CLOUDFLARED" tunnel --no-autoupdate \
               --url "http://127.0.0.1:${SERVE_EMU_PORT}" \
               > "$LOG_DIR/cloudflared.log" 2>&1 &
             PID=$!
@@ -799,7 +792,6 @@ jobs:
             fi
             echo "Tunnel attempt $ATTEMPT failed."
             tail -n 80 "$LOG_DIR/cloudflared.log" || true
-            kill -- "-$PID" 2>/dev/null || true
             kill "$PID" 2>/dev/null || true
             TUNNEL_URL=""
             (( ATTEMPT == 5 )) || sleep 20
@@ -811,7 +803,9 @@ jobs:
             echo
             echo "**Status:** Online"
             echo
-            echo "**Android image:** Official Google Play system image (API $ANDROID_API), unmodified and non-rooted"
+            echo "**Host:** GitHub-hosted Apple Silicon macOS 15"
+            echo
+            echo "**Android image:** Official Google Play ARM64 system image (API $ANDROID_API), unmodified and non-rooted"
             echo
             echo "**Integrity note:** This is an official, non-rooted emulator. No device identity spoofing or anti-detection bypass is applied."
             echo
@@ -835,7 +829,7 @@ jobs:
             echo
             echo "**Target install method:** Bazaar UI only (no target APK sideload)"
             echo
-            echo "**Android image:** Official Google Play API $ANDROID_API x86_64; ARM64 native-bridge status is recorded in diagnostics"
+            echo "**Android image:** API $ANDROID_API official Google Play arm64-v8a (native ARM64 guest on Apple Silicon)"
             echo
             echo "**Device:** $EMULATOR_SERIAL"
             echo
@@ -875,6 +869,23 @@ jobs:
                 printf '%s\n' "$TARGET_PATHS" | tee "$LOG_DIR/target-installed-apk-paths.txt"
                 adb -s "$EMULATOR_SERIAL" shell dumpsys package "$APP_PACKAGE" > "$LOG_DIR/target-package.txt" 2>&1 || true
                 adb -s "$EMULATOR_SERIAL" shell pm list packages -i | grep -F "$APP_PACKAGE" > "$LOG_DIR/target-install-source.txt" 2>&1 || true
+                DEVICE_PRIMARY_ABI="$(adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abi | tr -d '\r')"
+                APP_PRIMARY_ABI="$(grep -m1 -oE 'primaryCpuAbi=[^[:space:]]+' "$LOG_DIR/target-package.txt" | cut -d= -f2 || true)"
+                APP_NATIVE_LIB_DIR="$(grep -m1 -oE 'nativeLibraryDir=[^,[:space:]]+' "$LOG_DIR/target-package.txt" | cut -d= -f2 || true)"
+                {
+                  echo "device_primary_abi=$DEVICE_PRIMARY_ABI"
+                  echo "app_primary_cpu_abi=${APP_PRIMARY_ABI:-not-reported}"
+                  echo "app_native_library_dir=${APP_NATIVE_LIB_DIR:-not-reported}"
+                } | tee "$LOG_DIR/target-package-abi-check.txt"
+                if [[ "$DEVICE_PRIMARY_ABI" != "arm64-v8a" || "$APP_PRIMARY_ABI" != "arm64-v8a" ]]; then
+                  echo "::warning::Winzy or the Android guest is not assigned the expected arm64-v8a primary ABI. Inspect target-package-abi-check.txt before interpreting a native-library failure."
+                fi
+                if ! grep -Fq "installer=$BAZAAR_PACKAGE" "$LOG_DIR/target-install-source.txt"; then
+                  echo "::error::Target package exists, but Android does not report Bazaar as its installer. Refusing to launch it under the Bazaar-only policy."
+                  printf '\nExpected installer=%s; observed installer is missing or different.\n' "$BAZAAR_PACKAGE" >> "$LOG_DIR/target-install-source.txt"
+                  echo "Target package was not launched because its install source could not be verified." | tee "$LOG_DIR/target-install-launch-status.txt"
+                  exit 1
+                fi
                 adb -s "$EMULATOR_SERIAL" shell cmd package resolve-activity --brief "$APP_PACKAGE" > "$LOG_DIR/target-resolved-launcher.txt" 2>&1 || true
                 adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abilist > "$LOG_DIR/target-device-abilist.txt" 2>&1 || true
                 adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abi > "$LOG_DIR/target-device-primary-abi.txt" 2>&1 || true
@@ -918,8 +929,8 @@ jobs:
                   lines.append(f'  {lib}')
           found = {abi for abi, libs in libraries.items() if 'libreactnative.so' in libs}
           lines.append('libreactnative.so ABI(s): ' + (', '.join(sorted(found)) if found else 'NOT PRESENT in any pulled split'))
+          lines.append('arm64-v8a libreactnative.so (expected device ABI): ' + ('YES' if 'arm64-v8a' in found else 'NO'))
           lines.append('x86_64 libreactnative.so: ' + ('YES' if 'x86_64' in found else 'NO'))
-          lines.append('arm64-v8a libreactnative.so: ' + ('YES' if 'arm64-v8a' in found else 'NO'))
           report.write_text('\n'.join(lines) + '\n', encoding='utf-8')
           print(report.read_text(encoding='utf-8'))
           PY
@@ -956,12 +967,11 @@ jobs:
                 if grep -q 'com.facebook.soloader.*couldn.t find DSO to load: libreactnative.so' "$LOG_DIR/target-crash-after-launch.txt" "$LOG_DIR/live-logcat.txt" 2>/dev/null; then
                   cat > "$LOG_DIR/target-root-cause.txt" <<'EOF'
           Winzy launched from a Bazaar-installed package but crashed while React Native tried to load libreactnative.so.
-          Compare target-native-libraries.txt with target-device-abilist.txt.
-          If the library exists only for arm64-v8a, inspect native-bridge-check.txt: the x86_64 Google Play image must expose a working ARM64 native bridge for ARM-only libraries.
-          The ABI list and bridge property are recorded separately; advertising arm64-v8a alone does not prove that the bridge loaded successfully.
-          If the bridge is absent/disabled, use a real ARM64 Android host with KVM rather than changing device ABI properties.
-          If the bridge is present but SoLoader still cannot find the library, the app may have a SoLoader/split-APK compatibility issue that cannot be repaired without changing the app or using a real ARM64 device.
-          If the library is absent for every ABI, the installed Bazaar delivery is missing the React Native native library.
+          This workflow uses a native ARM64 Apple Silicon host and an official Google Play arm64-v8a guest; x86_64-to-ARM native translation is not part of this run.
+          Compare target-package-abi-check.txt, target-native-libraries.txt, target-device-abilist.txt, and target-crash-after-launch.txt.
+          If app_primary_cpu_abi is not arm64-v8a, inspect PackageManager ABI assignment and the installed split set.
+          If app_primary_cpu_abi is arm64-v8a and libreactnative.so is present in arm64-v8a, this is no longer the prior x86_64 device-ABI mismatch. A Winzy-side SoLoader/split-resolution defect or another native dependency problem remains possible.
+          SoLoader v0.13.0 documents a fix to search the APK directory for the ABI the app was installed for first and to detect ABI using ApplicationInfo.primaryCpuAbi; only Winzy's developer can update the app's bundled loader.
           The workflow does not patch, re-sign, sideload, or spoof the target app.
           EOF
                   echo "::warning::Winzy reproduced the libreactnative.so failure. Native-library/ABI evidence has been saved."
@@ -1038,8 +1048,6 @@ jobs:
           done < "$LOG_DIR/third-party-package-names.txt"
           timeout 30s adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abilist > "$LOG_DIR/final-device-abilist.txt" 2>&1
           timeout 30s adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abi > "$LOG_DIR/final-device-primary-abi.txt" 2>&1
-          timeout 30s adb -s "$EMULATOR_SERIAL" shell getprop ro.dalvik.vm.native.bridge > "$LOG_DIR/final-native-bridge-property.txt" 2>&1
-          timeout 30s adb -s "$EMULATOR_SERIAL" shell 'ls -l /system/lib64/libndk_translation.so /system/lib/libndk_translation.so /system/lib64/libhoudini.so /system/lib/libhoudini.so 2>&1 || true' > "$LOG_DIR/final-native-bridge-files.txt" 2>&1
           [[ -f "$RUNNER_TEMP/serve-emu-health.json" ]] && cp "$RUNNER_TEMP/serve-emu-health.json" "$LOG_DIR/serve-emu-health.json"
           [[ -f "$RUNNER_TEMP/tunnel-health.json" ]] && cp "$RUNNER_TEMP/tunnel-health.json" "$LOG_DIR/tunnel-health.json"
           python3 - "$SERVE_EMU_TOKEN" "$LOG_DIR" <<'PY'
@@ -1057,13 +1065,17 @@ jobs:
                       path.write_text(data.replace(token, '[REDACTED]'), encoding='utf-8')
           print('Diagnostic token redaction completed.')
           PY
-          find "$LOG_DIR" -maxdepth 1 -type f -printf '%f\n' | sort
+          python3 - "$LOG_DIR" <<'PYLIST'
+          import pathlib, sys
+          for path in sorted(pathlib.Path(sys.argv[1]).iterdir()):
+              if path.is_file(): print(path.name)
+          PYLIST
 
       - name: Upload diagnostic logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bazaar-winzy-api36-diagnostics-${{ github.run_number }}
+          name: bazaar-winzy-api36-native-arm64-diagnostics-${{ github.run_number }}
           path: ${{ runner.temp }}/android-logs/
           if-no-files-found: warn
           retention-days: 7
@@ -1077,7 +1089,7 @@ jobs:
             [[ -f "$FILE" ]] || continue
             PID="$(cat "$FILE")"
             [[ "$PID" =~ ^[0-9]+$ ]] || continue
-            kill -TERM -- "-$PID" 2>/dev/null || true
+            pkill -TERM -P "$PID" 2>/dev/null || true
             kill -TERM "$PID" 2>/dev/null || true
           done
           adb emu kill || true
