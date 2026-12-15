@@ -1,433 +1,1051 @@
-name: Winzy - Bazaar Browser Emulator
+name: Bazaar Android Emulator - Winzy install and crash diagnostics
 
 on:
   workflow_dispatch:
     inputs:
       session_minutes:
-        description: 'مدت نشست (دقیقه)'
+        description: "How long the Android emulator should remain online (1-330 minutes)"
         required: true
-        type: choice
-        options:
-          - '35'
-          - '45'
-          - '55'
-        default: '55'
-      stream_profile:
-        description: 'کیفیت تصویر و مصرف اینترنت'
+        default: "60"
+        type: string
+      bazaar_apk_path:
+        description: "Repository-relative path to the Bazaar APK used only to bootstrap Bazaar"
         required: true
-        type: choice
-        options:
-          - low
-          - balanced
-          - high
-        default: balanced
+        default: "Bazaar_30.4.0.apk"
+        type: string
+      bazaar_package:
+        description: "Expected Bazaar package name"
+        required: true
+        default: "com.farsitel.bazaar"
+        type: string
+      bazaar_activity:
+        description: "Optional Bazaar launcher Activity override; normally detected from the APK"
+        required: false
+        default: "com.farsitel.bazaar.MainActivity"
+        type: string
+      target_package:
+        description: "Winzy package to open and install from inside Bazaar (never sideloaded)"
+        required: true
+        default: "com.winzy.app"
+        type: string
+      target_activity:
+        description: "Optional Winzy launcher Activity override; normally resolved from Android"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: winzy-bazaar-browser-session
+  group: android-browser-emulator
   cancel-in-progress: true
 
 jobs:
   emulator:
-    name: Android + Bazaar + Winzy browser session
+    name: Install Bazaar and expose Android emulator
     runs-on: ubuntu-24.04
-    timeout-minutes: 80
+    timeout-minutes: 350
+
     env:
-      BAZAAR_PACKAGE: com.farsitel.bazaar
-      WINZY_PACKAGE: com.winzy.app
-      SESSION_MINUTES: ${{ inputs.session_minutes }}
-      STREAM_PROFILE: ${{ inputs.stream_profile }}
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      AVD_NAME: Bazaar_Winzy_API_36_Play
+      ANDROID_API: "36"
+      ANDROID_SYSTEM_IMAGE: "system-images;android-36;google_apis_playstore;x86_64"
+      EMULATOR_SERIAL: emulator-5554
+      SERVE_EMU_PORT: "3300"
+      # Pin the upstream source so the locally patched browser UI is reproducible.
+      SERVE_EMU_REF: "71adcd73e274b24bc5c77f763cfbf483700a0494"
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
+      - name: Checkout repository and Bazaar APK
+        uses: actions/checkout@v4
 
-      - name: Set up Node.js for Bazaar resolver
-        uses: actions/setup-node@v4
+      - name: Validate configuration
+        shell: bash
+        env:
+          SESSION_MINUTES: ${{ inputs.session_minutes }}
+          BAZAAR_APK_PATH_INPUT: ${{ inputs.bazaar_apk_path }}
+          BAZAAR_PACKAGE_INPUT: ${{ inputs.bazaar_package }}
+          BAZAAR_ACTIVITY_INPUT: ${{ inputs.bazaar_activity }}
+          TARGET_PACKAGE_INPUT: ${{ inputs.target_package }}
+          TARGET_ACTIVITY_INPUT: ${{ inputs.target_activity }}
+          SERVE_EMU_TOKEN: ${{ secrets.SERVE_EMU_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ -n "${SERVE_EMU_TOKEN:-}" ]] || { echo "::error::Missing SERVE_EMU_TOKEN secret."; exit 1; }
+          (( ${#SERVE_EMU_TOKEN} >= 24 )) || { echo "::error::SERVE_EMU_TOKEN must contain at least 24 characters."; exit 1; }
+          [[ "$SERVE_EMU_TOKEN" =~ ^[A-Za-z0-9._~-]+$ ]] || { echo "::error::SERVE_EMU_TOKEN has unsupported characters."; exit 1; }
+          [[ "$SESSION_MINUTES" =~ ^[0-9]+$ ]] || { echo "::error::Session duration must be numeric."; exit 1; }
+          (( SESSION_MINUTES >= 1 && SESSION_MINUTES <= 330 )) || { echo "::error::Session duration must be between 1 and 330 minutes."; exit 1; }
+          [[ -n "$BAZAAR_APK_PATH_INPUT" && "$BAZAAR_APK_PATH_INPUT" != /* && "$BAZAAR_APK_PATH_INPUT" != *".."* ]] || { echo "::error::Bazaar APK path must be repository-relative and must not contain '..'."; exit 1; }
+          [[ "$BAZAAR_APK_PATH_INPUT" == *.apk || "$BAZAAR_APK_PATH_INPUT" == *.APK ]] || { echo "::error::Bazaar APK path must end in .apk."; exit 1; }
+          [[ "$BAZAAR_PACKAGE_INPUT" =~ ^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$ ]] || { echo "::error::Invalid Bazaar package name."; exit 1; }
+          [[ "$TARGET_PACKAGE_INPUT" =~ ^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$ ]] || { echo "::error::Invalid target package name."; exit 1; }
+          if [[ -n "$BAZAAR_ACTIVITY_INPUT" ]]; then
+            [[ "$BAZAAR_ACTIVITY_INPUT" =~ ^(\.?[A-Za-z][A-Za-z0-9_.$]*|[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_.$]*)+)$ ]] || { echo "::error::Invalid Bazaar Activity override."; exit 1; }
+          fi
+          if [[ -n "$TARGET_ACTIVITY_INPUT" ]]; then
+            [[ "$TARGET_ACTIVITY_INPUT" =~ ^(\.?[A-Za-z][A-Za-z0-9_.$]*|[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_.$]*)+)$ ]] || { echo "::error::Invalid target Activity override."; exit 1; }
+          fi
+          {
+            echo "SESSION_SECONDS=$((SESSION_MINUTES * 60))"
+            echo "BAZAAR_APK_PATH_INPUT=$BAZAAR_APK_PATH_INPUT"
+            echo "BAZAAR_PACKAGE_INPUT=$BAZAAR_PACKAGE_INPUT"
+            echo "BAZAAR_ACTIVITY_INPUT=$BAZAAR_ACTIVITY_INPUT"
+            echo "TARGET_PACKAGE_INPUT=$TARGET_PACKAGE_INPUT"
+            echo "TARGET_ACTIVITY_INPUT=$TARGET_ACTIVITY_INPUT"
+          } >> "$GITHUB_ENV"
+          echo "Configuration validated: Bazaar=$BAZAAR_PACKAGE_INPUT target=$TARGET_PACKAGE_INPUT duration=${SESSION_MINUTES}m"
+
+      - name: Check KVM acceleration
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -e /dev/kvm ]] || { echo "::error::KVM is unavailable on this runner."; exit 1; }
+          sudo chmod 666 /dev/kvm || true
+          ls -l /dev/kvm
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
         with:
-          node-version: '22'
+          distribution: temurin
+          java-version: "17"
 
-      - name: Set up Bun for serve-emu
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
+
+      - name: Install Linux dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl wget unzip zip jq python3 procps psmisc git patch \
+            libpulse0 libnss3 libx11-6 libx11-xcb1 libxcb1 libxcomposite1 \
+            libxcursor1 libxi6 libxtst6 libasound2t64 libfontconfig1 \
+            libglib2.0-0t64 libdbus-1-3 libxkbcommon0 libxkbcommon-x11-0
+          sudo ldconfig
+
+      - name: Install Android emulator packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --install \
+            "platform-tools" \
+            "emulator" \
+            "platforms;android-36" \
+            "build-tools;35.0.0" \
+            "$ANDROID_SYSTEM_IMAGE"
+          echo "$ANDROID_SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "$ANDROID_SDK_ROOT/emulator" >> "$GITHUB_PATH"
+          "$ANDROID_SDK_ROOT/emulator/emulator" -version
+          adb version
+
+      - name: Create Android Virtual Device
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo no | avdmanager create avd --force --name "$AVD_NAME" \
+            --package "$ANDROID_SYSTEM_IMAGE" --device pixel_2
+          test -d "$HOME/.android/avd/${AVD_NAME}.avd"
+
+      - name: Start Android Emulator
+        shell: bash
+        env:
+          LOG_DIR: ${{ runner.temp }}/android-logs
+        run: |
+          set -euo pipefail
+          mkdir -p "$LOG_DIR"
+          nohup "$ANDROID_SDK_ROOT/emulator/emulator" \
+            -avd "$AVD_NAME" -port 5554 -no-window -no-boot-anim \
+            -no-snapshot -gpu swiftshader_indirect -memory 4096 -cores 4 \
+            -camera-back none -camera-front none -netdelay none -netspeed full \
+            > "$LOG_DIR/emulator.log" 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/emulator.pid"
+          adb start-server
+          timeout 360s adb -s "$EMULATOR_SERIAL" wait-for-device
+          BOOT_OK=0
+          for i in $(seq 1 120); do
+            if [[ "$(adb -s "$EMULATOR_SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == "1" ]]; then
+              BOOT_OK=1; break
+            fi
+            echo "Waiting for Android boot: $i/120"
+            sleep 3
+          done
+          if [[ "$BOOT_OK" != 1 ]]; then
+            echo "::error::Android emulator did not complete boot."
+            tail -n 160 "$LOG_DIR/emulator.log" || true
+            exit 1
+          fi
+          adb -s "$EMULATOR_SERIAL" shell settings put global window_animation_scale 0 || true
+          adb -s "$EMULATOR_SERIAL" shell settings put global transition_animation_scale 0 || true
+          adb -s "$EMULATOR_SERIAL" shell settings put global animator_duration_scale 0 || true
+          adb -s "$EMULATOR_SERIAL" shell settings put system screen_off_timeout 2147483647 || true
+          adb -s "$EMULATOR_SERIAL" shell svc power stayon true || true
+          adb -s "$EMULATOR_SERIAL" shell input keyevent KEYCODE_WAKEUP || true
+          # Keep the stock AVD profile; only prevent the remote screen from sleeping.
+          echo "Android boot completed with the stock AVD display profile and stay-awake enabled."
+
+      - name: Verify official Google Play components and stock build state
+        shell: bash
+        env:
+          LOG_DIR: ${{ runner.temp }}/android-logs
+        run: |
+          set -euo pipefail
+          mkdir -p "$LOG_DIR"
+          STORE_PATH="$(adb -s "$EMULATOR_SERIAL" shell pm path com.android.vending 2>/dev/null | tr -d '\r' || true)"
+          GMS_PATH="$(adb -s "$EMULATOR_SERIAL" shell pm path com.google.android.gms 2>/dev/null | tr -d '\r' || true)"
+          [[ -n "$STORE_PATH" ]] || { echo "::error::The selected image does not contain the Google Play Store package."; exit 1; }
+          [[ -n "$GMS_PATH" ]] || { echo "::error::Google Play services are missing from the selected system image."; exit 1; }
+          DEBUGGABLE="$(adb -s "$EMULATOR_SERIAL" shell getprop ro.debuggable | tr -d '\r')"
+          SECURE="$(adb -s "$EMULATOR_SERIAL" shell getprop ro.secure | tr -d '\r')"
+          {
+            echo "system_image=$ANDROID_SYSTEM_IMAGE"
+            echo "google_play_store=$STORE_PATH"
+            echo "google_play_services=$GMS_PATH"
+            echo "ro.debuggable=$DEBUGGABLE"
+            echo "ro.secure=$SECURE"
+            echo "build_fingerprint=$(adb -s "$EMULATOR_SERIAL" shell getprop ro.build.fingerprint | tr -d '\r')"
+            echo "build_tags=$(adb -s "$EMULATOR_SERIAL" shell getprop ro.build.tags | tr -d '\r')"
+          } | tee "$LOG_DIR/official-image-check.txt"
+          if [[ "$DEBUGGABLE" != "0" || "$SECURE" != "1" ]]; then
+            echo "::warning::The image security properties differ from the expected release-image baseline; inspect official-image-check.txt."
+          fi
+          echo "Google Play Store and Google Play services are present. No root or system-property spoofing was performed."
+
+      - name: Inspect Android emulator
+        shell: bash
+        env:
+          LOG_DIR: ${{ runner.temp }}/android-logs
+        run: |
+          set -euo pipefail
+          mkdir -p "$LOG_DIR"
+          {
+            echo "Android version: $(adb -s "$EMULATOR_SERIAL" shell getprop ro.build.version.release | tr -d '\r')"
+            echo "SDK: $(adb -s "$EMULATOR_SERIAL" shell getprop ro.build.version.sdk | tr -d '\r')"
+            echo "ABIs: $(adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abilist | tr -d '\r')"
+            echo "ABIs32: $(adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abilist32 | tr -d '\r')"
+            echo "Build fingerprint: $(adb -s "$EMULATOR_SERIAL" shell getprop ro.build.fingerprint | tr -d '\r')"
+            echo "Build tags: $(adb -s "$EMULATOR_SERIAL" shell getprop ro.build.tags | tr -d '\r')"
+            echo "Debuggable: $(adb -s "$EMULATOR_SERIAL" shell getprop ro.debuggable | tr -d '\r')"
+            echo "Secure: $(adb -s "$EMULATOR_SERIAL" shell getprop ro.secure | tr -d '\r')"
+            adb -s "$EMULATOR_SERIAL" shell wm size
+            adb -s "$EMULATOR_SERIAL" shell wm density
+            adb devices -l
+          } | tee "$LOG_DIR/device-info.txt"
+
+      - name: Start persistent Android crash-log capture
+        shell: bash
+        env:
+          LOG_DIR: ${{ runner.temp }}/android-logs
+        run: |
+          set -euo pipefail
+          mkdir -p "$LOG_DIR"
+          adb -s "$EMULATOR_SERIAL" logcat -c || true
+          # Keep the full Android log stream on the GitHub runner while the user
+          # installs/opens apps inside Bazaar. No second phone or local adb is used.
+          setsid adb -s "$EMULATOR_SERIAL" logcat -b all -v threadtime \
+            > "$LOG_DIR/live-logcat.txt" 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/logcat.pid"
+          sleep 2
+          kill -0 "$(cat "$RUNNER_TEMP/logcat.pid")" 2>/dev/null || {
+            echo "::error::Persistent logcat capture could not start."; exit 1;
+          }
+          echo "Persistent logcat capture is running on the GitHub runner."
+
+      - name: Inspect Bazaar APK and detect launch component
+        id: targetapp
+        shell: bash
+        env:
+          LOG_DIR: ${{ runner.temp }}/android-logs
+        run: |
+          set -euo pipefail
+          mkdir -p "$LOG_DIR"
+          APK_PATH="$GITHUB_WORKSPACE/$BAZAAR_APK_PATH_INPUT"
+          APK_REAL="$(realpath -e "$APK_PATH" 2>/dev/null || true)"
+          [[ -n "$APK_REAL" && -f "$APK_REAL" ]] || { echo "::error::Bazaar APK not found in repository: $BAZAAR_APK_PATH_INPUT"; exit 1; }
+          case "$APK_REAL" in
+            "$GITHUB_WORKSPACE"/*) ;;
+            *) echo "::error::APK path resolves outside the checked-out repository."; exit 1 ;;
+          esac
+          unzip -tq "$APK_REAL" >/dev/null || { echo "::error::The selected APK is not a valid ZIP/APK file."; exit 1; }
+          AAPT="$(find "$ANDROID_SDK_ROOT/build-tools" -maxdepth 2 -type f -name aapt -perm -111 | sort -V | tail -n 1)"
+          [[ -x "$AAPT" ]] || { echo "::error::aapt was not found."; exit 1; }
+          "$AAPT" dump badging "$APK_REAL" > "$LOG_DIR/apk-badging.txt"
+          python3 - "$APK_REAL" "$LOG_DIR/apk-badging.txt" "$BAZAAR_PACKAGE_INPUT" "$BAZAAR_ACTIVITY_INPUT" "$TARGET_PACKAGE_INPUT" "$TARGET_ACTIVITY_INPUT" "$GITHUB_ENV" "$GITHUB_OUTPUT" "$LOG_DIR/apk-inspection.txt" <<'PY'
+          import pathlib, re, sys, zipfile
+          apk = pathlib.Path(sys.argv[1])
+          badging_path = pathlib.Path(sys.argv[2])
+          expected_bazaar_package, bazaar_activity_override, target_package, target_activity = sys.argv[3:7]
+          github_env, github_output, report = map(pathlib.Path, sys.argv[7:10])
+          badging = badging_path.read_text(encoding='utf-8', errors='replace')
+          package_match = re.search(r"^package: name='([^']+)'(?:\s+versionCode='([^']*)')?(?:\s+versionName='([^']*)')?", badging, re.M)
+          if not package_match:
+              raise SystemExit('aapt could not identify the Android package in the APK')
+          package, version_code, version_name = package_match.group(1, 2, 3)
+          launcher_match = re.search(r"^launchable-activity: name='([^']+)'", badging, re.M)
+          launcher = launcher_match.group(1) if launcher_match else ''
+          if expected_bazaar_package and expected_bazaar_package != package:
+              raise SystemExit(f'Expected Bazaar package {expected_bazaar_package!r} does not match selected APK package {package!r}')
+          activity = bazaar_activity_override or launcher
+          if not activity:
+              raise SystemExit('No launchable Bazaar Activity was found. Set the bazaar_activity workflow input explicitly.')
+          if activity.startswith('.'):
+              activity = package + activity
+          elif '.' not in activity:
+              activity = package + '.' + activity
+          if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_.$]*)+', activity):
+              raise SystemExit(f'Invalid resolved Activity class: {activity!r}')
+          with zipfile.ZipFile(apk) as zf:
+              abis = sorted({m.split('/')[1] for m in zf.namelist() if m.startswith('lib/') and len(m.split('/')) > 2 and m.endswith('.so')})
+              native = ','.join(abis) if abis else 'none'
+          values = {
+              'BAZAAR_PACKAGE': package,
+              'BAZAAR_ACTIVITY': activity,
+              'APP_PACKAGE': target_package,
+              'APP_ACTIVITY': target_activity,
+              'BAZAAR_APK_ABIS': native,
+          }
+          with github_env.open('a', encoding='utf-8') as f:
+              for key, value in values.items():
+                  f.write(f'{key}={value}\n')
+          with github_output.open('a', encoding='utf-8') as f:
+              f.write(f'package={package}\nactivity={activity}\nversion_code={version_code or ""}\nversion_name={version_name or ""}\nabis={native}\n')
+          report.write_text(
+              f'BazaarAPK={apk.name}\nBytes={apk.stat().st_size}\nBazaarPackage={package}\nTargetPackage={target_package}\n'
+              f'VersionCode={version_code or "unknown"}\nVersionName={version_name or "unknown"}\n'
+              f'BazaarLauncherActivity={launcher or "not declared"}\nBazaarSelectedActivity={activity}\nTargetActivityOverride={target_activity or "auto-resolve"}\nBazaarAPKNativeABIs={native}\n',
+              encoding='utf-8',
+          )
+          print(report.read_text(encoding='utf-8'))
+          PY
+
+      - name: Install Bazaar APK
+        id: install
+        shell: bash
+        env:
+          LOG_DIR: ${{ runner.temp }}/android-logs
+        run: |
+          set -euo pipefail
+          mkdir -p "$LOG_DIR"
+          APK_PATH="$GITHUB_WORKSPACE/$BAZAAR_APK_PATH_INPUT"
+          if ! adb -s "$EMULATOR_SERIAL" install -r "$APK_PATH" > "$LOG_DIR/bazaar-apk-install.txt" 2>&1; then
+            cat "$LOG_DIR/bazaar-apk-install.txt"
+            if grep -q 'INSTALL_FAILED_NO_MATCHING_ABIS' "$LOG_DIR/bazaar-apk-install.txt"; then
+              echo "::error::The Bazaar bootstrap APK has no compatible ABI. Detected Bazaar APK ABIs: ${BAZAAR_APK_ABIS:-unknown}."
+            else
+              echo "::error::Android could not install the Bazaar bootstrap APK. See bazaar-apk-install.txt in the diagnostics artifact."
+            fi
+            exit 1
+          fi
+          cat "$LOG_DIR/bazaar-apk-install.txt"
+          PACKAGE_PATH="$(adb -s "$EMULATOR_SERIAL" shell pm path "$BAZAAR_PACKAGE" 2>/dev/null | tr -d '\r' || true)"
+          [[ -n "$PACKAGE_PATH" ]] || { echo "::error::Bazaar package $BAZAAR_PACKAGE is not installed after bootstrap installation."; exit 1; }
+          echo "$PACKAGE_PATH" | tee "$LOG_DIR/bazaar-application-path.txt"
+          adb -s "$EMULATOR_SERIAL" shell dumpsys package "$BAZAAR_PACKAGE" \
+            > "$LOG_DIR/bazaar-package-before-launch.txt" 2>&1 || true
+          adb -s "$EMULATOR_SERIAL" shell cmd package resolve-activity --brief "$BAZAAR_PACKAGE" \
+            > "$LOG_DIR/bazaar-resolved-launch-activity.txt" 2>&1 || true
+          echo "Bazaar bootstrap installed: package=$BAZAAR_PACKAGE activity=$BAZAAR_ACTIVITY"
+          echo "Target app will not be installed with adb; it must be installed by tapping Install inside Bazaar."
+
+      - name: Capture Bazaar bootstrap metadata
+        shell: bash
+        env:
+          LOG_DIR: ${{ runner.temp }}/android-logs
+        run: |
+          set -euo pipefail
+          mkdir -p "$LOG_DIR"
+          adb -s "$EMULATOR_SERIAL" shell pm path "$BAZAAR_PACKAGE" > "$LOG_DIR/bazaar-apk-paths.txt" 2>&1 || true
+          adb -s "$EMULATOR_SERIAL" shell dumpsys package "$BAZAAR_PACKAGE" > "$LOG_DIR/bazaar-package.txt" 2>&1 || true
+          adb -s "$EMULATOR_SERIAL" shell cmd package resolve-activity --brief "$BAZAAR_PACKAGE" > "$LOG_DIR/bazaar-launcher.txt" 2>&1 || true
+          adb -s "$EMULATOR_SERIAL" shell pm list packages -i | grep -F "$BAZAAR_PACKAGE" > "$LOG_DIR/bazaar-installer.txt" 2>&1 || true
+          echo "Bazaar bootstrap metadata captured. Target app is intentionally not sideloaded."
+
+      - name: Open Winzy listing inside Bazaar
+        shell: bash
+        env:
+          LOG_DIR: ${{ runner.temp }}/android-logs
+        run: |
+          set -euo pipefail
+          mkdir -p "$LOG_DIR"
+          BAZAAR_DETAIL_URI="bazaar://details?id=${APP_PACKAGE}"
+          echo "Opening target listing in Bazaar: $BAZAAR_DETAIL_URI"
+          START_OUTPUT="$(adb -s "$EMULATOR_SERIAL" shell am start -W -a android.intent.action.VIEW -d "$BAZAAR_DETAIL_URI" -p "$BAZAAR_PACKAGE" 2>&1 | tr -d '\r' || true)"
+          printf '%s\n' "$START_OUTPUT" | tee "$LOG_DIR/bazaar-target-listing-open.log"
+          if grep -Eiq 'Error type|Error:|Exception|unable to resolve|does not exist|SecurityException' <<< "$START_OUTPUT"; then
+            echo "::warning::Bazaar did not confirm the target listing intent. It will still be available to search manually inside Bazaar."
+          fi
+          sleep 5
+          adb -s "$EMULATOR_SERIAL" shell dumpsys activity activities > "$LOG_DIR/bazaar-listing-activities.txt" 2>&1 || true
+          adb -s "$EMULATOR_SERIAL" exec-out screencap -p > "$LOG_DIR/bazaar-target-listing.png" 2>/dev/null || true
+          echo "Install $APP_PACKAGE only with the Bazaar Install button; the workflow contains no target-app adb install command."
+
+      - name: Set up Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.3.13'
+          bun-version: "1.3.13"
+
+      - name: Build patched serve-emu with fullscreen and low-latency mobile controls
+        shell: bash
+        env:
+          LOG_DIR: ${{ runner.temp }}/android-logs
+        run: |
+          set -euo pipefail
+          SRC="$RUNNER_TEMP/serve-emu-source"
+          git clone --filter=blob:none https://github.com/jiunshinn/serve-emu.git "$SRC"
+          git -C "$SRC" checkout --detach "$SERVE_EMU_REF"
+
+          python3 - "$SRC" <<'PY'
+          from pathlib import Path
+          import json, os, sys, textwrap
+          root = Path(sys.argv[1])
+          app_package = os.environ["APP_PACKAGE"]
+          app_activity = os.environ["APP_ACTIVITY"]
+
+          def replace_once(rel, old, new):
+              path = root / rel
+              source = path.read_text(encoding='utf-8')
+              count = source.count(old)
+              if count != 1:
+                  raise SystemExit(f'{rel}: expected exactly one patch anchor, found {count}: {old[:90]!r}')
+              path.write_text(source.replace(old, new, 1), encoding='utf-8')
+              print(f'Patched {rel}')
+
+          # Do not focus the hidden keyboard input automatically on page load.
+          replace_once(
+              'packages/serve-emu/src/ui/app.tsx',
+              '  const [keyboardActive, setKeyboardActive] = useState(true);',
+              '  const [keyboardActive, setKeyboardActive] = useState(false);',
+          )
+          replace_once(
+              'packages/serve-emu/src/ui/app.tsx',
+              '  useEffect(() => {\n    keyboardProxyRef.current?.focus({ preventScroll: true });\n  }, []);\n\n',
+              '',
+          )
+
+          # Touches on the Android screen must never focus the host browser IME.
+          # Mouse users retain the desktop keyboard passthrough behavior.
+          replace_once(
+              'packages/serve-emu/src/ui/components/device-stream.tsx',
+              '    keyboardProxyRef?.current?.focus({ preventScroll: true });',
+              '    if (e.pointerType === "mouse") {\n      keyboardProxyRef?.current?.focus({ preventScroll: true });\n    }',
+          )
+
+          # Keep keyboard state in AppShell, but remove the floating overlay from
+          # the device canvas so it cannot cover the target app's bottom navigation area.
+          replace_once(
+              'packages/serve-emu/src/ui/components/device-stream.tsx',
+              '  keyboardActive?: boolean;\n',
+              '',
+          )
+          replace_once(
+              'packages/serve-emu/src/ui/components/device-stream.tsx',
+              '  keyboardProxyRef,\n  keyboardActive = true,\n}: Props) {',
+              '  keyboardProxyRef,\n}: Props) {',
+          )
+          old_keyboard_button = "\n".join([
+              "      {!keyboardActive && (",
+              "        <button",
+              '          type="button"',
+              '          className="keyboard-hint"',
+              '          onClick={() => keyboardProxyRef?.current?.focus({ preventScroll: true })}',
+              "        >",
+              "          Click to resume keyboard input",
+              "        </button>",
+              "      )}",
+          ])
+          replace_once(
+              'packages/serve-emu/src/ui/components/device-stream.tsx',
+              old_keyboard_button,
+              '',
+          )
+          replace_once(
+              'packages/serve-emu/src/ui/app.tsx',
+              '            keyboardActive={keyboardActive}\n',
+              '',
+          )
+
+          # The footer gets a deliberate keyboard toggle; a normal touchscreen
+          # tap only sends Android touch input and never opens the phone IME.
+          control_props_old = "\n".join([
+              "type Props = {",
+              "  onPress: (key: HardwareKey) => void;",
+              "};",
+          ])
+          control_props_new = "\n".join([
+              "type Props = {",
+              "  onPress: (key: HardwareKey) => void;",
+              "  onKeyboard: () => void;",
+              "  keyboardActive: boolean;",
+              "  onTools: () => void;",
+              "  onFullscreen: () => void;",
+              "};",
+          ])
+          replace_once(
+              'packages/serve-emu/src/ui/components/control-bar.tsx',
+              control_props_old,
+              control_props_new,
+          )
+          replace_once(
+              'packages/serve-emu/src/ui/components/control-bar.tsx',
+              'export function ControlBar({ onPress }: Props) {',
+              'export function ControlBar({ onPress, onKeyboard, keyboardActive, onTools, onFullscreen }: Props) {',
+          )
+          replace_once(
+              'packages/serve-emu/src/ui/components/control-bar.tsx',
+              '    <footer>\n',
+              '    <footer>\n      <button type="button" className="keyboard-toggle" aria-pressed={keyboardActive} aria-label="Toggle remote keyboard" title="Open or close the keyboard for the Android device" onPointerDown={(event) => event.preventDefault()} onClick={onKeyboard}>{keyboardActive ? "Keys on" : "Keys"}</button>\n      <button type="button" className="tools-toggle" aria-label="Show tools" onPointerDown={(event) => event.preventDefault()} onClick={onTools}>Tools</button>\n      <button type="button" className="fullscreen-toggle" aria-label="Toggle full screen" title="Enter or exit browser full screen" onPointerDown={(event) => event.preventDefault()} onClick={onFullscreen}>Full</button>\n',
+          )
+          app_onpress_old = "\n".join([
+              "  const onPress = useCallback(",
+              '    (key: HardwareKey) => send({ type: key }),',
+              "    [send],",
+              "  );",
+          ])
+          app_onpress_new = app_onpress_old + "\n\n" + "\n".join([
+              "  const onKeyboard = useCallback(() => {",
+              "    const proxy = keyboardProxyRef.current;",
+              "    if (!proxy) return;",
+              "    if (document.activeElement === proxy) proxy.blur();",
+              "    else proxy.focus({ preventScroll: true });",
+              "  }, []);",
+              "  const onTools = useCallback(() => {",
+              '    document.documentElement.classList.toggle("mobile-tools-open");',
+              "  }, []);",
+              "  const onFullscreen = useCallback(() => {",
+              "    const root = document.documentElement;",
+              "    if (document.fullscreenElement) {",
+              "      void document.exitFullscreen().catch(() => {});",
+              "      return;",
+              "    }",
+              "    if (root.requestFullscreen) {",
+              '      void root.requestFullscreen({ navigationUI: "hide" }).catch(() => {});',
+              "    }",
+              "  }, []);",
+          ])
+          replace_once('packages/serve-emu/src/ui/app.tsx', app_onpress_old, app_onpress_new)
+          replace_once(
+              'packages/serve-emu/src/ui/app.tsx',
+              '<StableControlBar onPress={onPress} />',
+              '<StableControlBar onPress={onPress} onKeyboard={onKeyboard} keyboardActive={keyboardActive} onTools={onTools} onFullscreen={onFullscreen} />',
+          )
+
+          # Pre-fill the package and launcher Activity detected from the selected APK.
+          replace_once(
+              'packages/serve-emu/src/ui/components/app-management-panel.tsx',
+              '  const [packageName, setPackageName] = useState("");',
+              '  const [packageName, setPackageName] = useState(' + json.dumps(app_package) + ');',
+          )
+          replace_once(
+              'packages/serve-emu/src/ui/components/app-management-panel.tsx',
+              '  const [activity, setActivity] = useState("");',
+              '  const [activity, setActivity] = useState(' + json.dumps(app_activity) + ');',
+          )
+
+          # Wait for Android ActivityManager to report the explicit launch result.
+          replace_once(
+              'packages/serve-emu/src/app-management.ts',
+              'serial, ["am", "start", "-n", shellQuote(component)], dependencies);',
+              'serial, ["am", "start", "-W", "-n", shellQuote(component)], dependencies);',
+          )
+
+          # A cancelled touch releases at its last valid position, not (0,0).
+          old_leave = "\n".join([
+              "  const onPointerLeave = () => {",
+              "    if (!activeRef.current) pointerMoveSchedulerRef.current?.cancel();",
+              "    reportAccessibilityHover(null);",
+              "  };",
+          ])
+          new_cancel = "\n".join([
+              "  const cancelPointer = (e: PointerEvent<HTMLCanvasElement>) => {",
+              "    if (!activeRef.current || e.pointerId !== activeRef.current.id) return;",
+              "    e.preventDefault();",
+              "    pointerMoveSchedulerRef.current?.flush();",
+              "    const active = activeRef.current;",
+              "    if (!active) return;",
+              '    sendTouch("up", { x: active.x, y: active.y }, active.id);',
+              "    try {",
+              "      e.currentTarget.releasePointerCapture(active.id);",
+              "    } catch {}",
+              "    activeRef.current = null;",
+              "  };",
+              "",
+              "  const onPointerLeave = () => {",
+              "    if (!activeRef.current) pointerMoveSchedulerRef.current?.cancel();",
+              "    reportAccessibilityHover(null);",
+              "  };",
+          ])
+          replace_once(
+              'packages/serve-emu/src/ui/components/device-stream.tsx',
+              old_leave,
+              new_cancel,
+          )
+          replace_once(
+              'packages/serve-emu/src/ui/components/device-stream.tsx',
+              '        onPointerCancel={stopPointer}',
+              '        onPointerCancel={cancelPointer}',
+          )
+          replace_once(
+              'packages/serve-emu/src/ui/components/device-stream.tsx',
+              '        onPointerCancel={cancelPointer}',
+              '        onPointerCancel={cancelPointer}\n        onLostPointerCapture={cancelPointer}',
+          )
+          replace_once(
+              'packages/serve-emu/src/ui/components/device-stream.tsx',
+              '    canvasRef.current?.setPointerCapture(e.pointerId);',
+              '    try { e.currentTarget.setPointerCapture(e.pointerId); } catch {}',
+          )
+
+          # Mobile gets the complete viewport. The footer floats above the stream;
+          # the tools panel can be opened temporarily from the floating control bar.
+          mobile_css = textwrap.dedent("""
+            /* Mobile: true edge-to-edge Android display. */
+            @media (max-width: 920px) and (pointer: coarse) {
+              html, body {
+                width: 100%; height: 100%; min-height: 100%; margin: 0;
+                overflow: hidden; overscroll-behavior: none; background: #000;
+              }
+              #root {
+                position: relative; display: block; width: 100vw;
+                height: 100vh; height: 100dvh; min-height: 0;
+                overflow: hidden; padding: 0;
+              }
+              #root > header { display: none !important; }
+              main.app-layout,
+              main.app-layout.devices-open,
+              main.app-layout.devices-collapsed {
+                position: absolute; inset: 0; display: block;
+                width: 100%; height: 100%; min-height: 0; max-height: none;
+                overflow: hidden; padding: 0; margin: 0; border: 0; gap: 0;
+              }
+              .device-sidebar, .side-panel { display: none !important; }
+              .device {
+                position: absolute; inset: 0; display: grid; place-items: center;
+                width: 100%; height: 100%; min-width: 0; min-height: 0;
+                max-width: none; max-height: none; margin: 0; padding: 0;
+                border: 0; border-radius: 0; box-shadow: none;
+                overflow: hidden; background: #000;
+              }
+              .stream-surface {
+                position: absolute; inset: 0; display: grid; place-items: center;
+                width: 100%; height: 100%; min-width: 0; min-height: 0;
+                overflow: hidden; touch-action: none; user-select: none;
+                -webkit-user-select: none;
+              }
+              .stream-surface canvas {
+                display: block; width: auto; height: auto;
+                max-width: 100%; max-height: 100%; object-fit: contain;
+                touch-action: none; user-select: none; -webkit-user-select: none;
+                -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
+              }
+              footer {
+                position: fixed; z-index: 250; left: 50%;
+                bottom: max(6px, env(safe-area-inset-bottom));
+                transform: translateX(-50%); display: flex; flex-wrap: nowrap;
+                flex-direction: row; align-items: center; justify-content: center;
+                gap: 4px; width: max-content; max-width: calc(100vw - 8px);
+                overflow-x: auto; overflow-y: hidden; padding: 5px;
+                border: 1px solid rgba(255,255,255,.16); border-radius: 14px;
+                background: rgba(12,12,16,.76); box-shadow: 0 4px 20px rgba(0,0,0,.35);
+                backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+                scrollbar-width: none; pointer-events: none; box-sizing: border-box;
+              }
+              footer::-webkit-scrollbar { display: none; }
+              footer button {
+                flex: 0 0 auto; min-width: 40px; min-height: 40px;
+                margin: 0; padding: 8px 9px; border-radius: 9px;
+                font-size: 11px; line-height: 1; white-space: nowrap;
+                pointer-events: auto; touch-action: manipulation;
+                -webkit-tap-highlight-color: transparent;
+              }
+              html.mobile-tools-open .side-panel {
+                position: fixed; z-index: 220;
+                inset: max(8px, env(safe-area-inset-top)) 8px 62px 8px;
+                display: flex !important; width: auto; max-width: none;
+                max-height: none; min-height: 0; overflow: auto; padding: 10px;
+                border: 1px solid #34343d; border-radius: 14px;
+                background: rgba(12,12,16,.97); box-shadow: 0 8px 32px rgba(0,0,0,.55);
+                overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
+              }
+            }
+          """)
+          css_path = root / 'packages/serve-emu/src/ui/styles.css'
+          css = css_path.read_text(encoding='utf-8')
+          if 'Mobile: true edge-to-edge Android display' in css:
+              raise SystemExit('Mobile CSS patch already exists; refusing to apply it twice')
+          css_path.write_text(css + mobile_css, encoding='utf-8')
+          print('Patched true edge-to-edge mobile layout')
+          PY
+
+          cd "$SRC"
+          bun install --frozen-lockfile
+          bun run --filter serve-emu typecheck:ui
+          bun run --filter serve-emu setup
+          echo "SERVE_EMU_SOURCE=$SRC" >> "$GITHUB_ENV"
+          mkdir -p "$LOG_DIR"
+          git -C "$SRC" rev-parse HEAD | tee "$LOG_DIR/serve-emu-source-commit.txt"
+          echo "Patched serve-emu UI built and typechecked with edge-to-edge mobile mode."
+
+      - name: Start serve-emu
+        shell: bash
+        env:
+          SERVE_EMU_TOKEN: ${{ secrets.SERVE_EMU_TOKEN }}
+          LOG_DIR: ${{ runner.temp }}/android-logs
+        run: |
+          set -euo pipefail
+          mkdir -p "$LOG_DIR"
+          cd "$SERVE_EMU_SOURCE"
+          setsid bun run packages/serve-emu/src/cli.ts \
+            --host 0.0.0.0 \
+            --port "$SERVE_EMU_PORT" \
+            --token "$SERVE_EMU_TOKEN" \
+            --serial "$EMULATOR_SERIAL" \
+            --max-fps 24 \
+            --bit-rate 1500000 \
+            --max-size 1024 \
+            > "$LOG_DIR/serve-emu.log" 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/serve-emu.pid"
+          READY=0
+          for i in $(seq 1 90); do
+            if curl -fsS --max-time 5 -H "Authorization: Bearer $SERVE_EMU_TOKEN" \
+              "http://127.0.0.1:${SERVE_EMU_PORT}/health" > "$RUNNER_TEMP/serve-emu-health.json" 2>/dev/null; then
+              READY=1; break
+            fi
+            if ! kill -0 "$(cat "$RUNNER_TEMP/serve-emu.pid")" 2>/dev/null; then
+              echo "::error::serve-emu exited unexpectedly."; tail -n 160 "$LOG_DIR/serve-emu.log" || true; exit 1
+            fi
+            sleep 2
+          done
+          [[ "$READY" == 1 ]] || { echo "::error::serve-emu health check failed."; tail -n 160 "$LOG_DIR/serve-emu.log" || true; exit 1; }
+          echo "serve-emu is ready."
 
       - name: Install cloudflared
         shell: bash
         run: |
-          set -Eeuo pipefail
-          curl -fL --retry 4 --retry-delay 2 --retry-all-errors \
-            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
-            -o /tmp/cloudflared
-          sudo install -m 0755 /tmp/cloudflared /usr/local/bin/cloudflared
-          cloudflared --version
+          set -euo pipefail
+          BIN="$RUNNER_TEMP/cloudflared"
+          curl --fail --location --retry 5 --retry-all-errors --retry-delay 3 \
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" \
+            --output "$BIN"
+          chmod +x "$BIN"
+          "$BIN" --version
+          echo "CLOUDFLARED=$BIN" >> "$GITHUB_ENV"
 
-      - name: Resolve and download Cafe Bazaar from its CDN
+      - name: Start Cloudflare Quick Tunnel
+        id: tunnel
         shell: bash
+        env:
+          SERVE_EMU_TOKEN: ${{ secrets.SERVE_EMU_TOKEN }}
+          LOG_DIR: ${{ runner.temp }}/android-logs
         run: |
-          set -Eeuo pipefail
-          mkdir -p artifacts
+          set -euo pipefail
+          mkdir -p "$LOG_DIR"
+          TUNNEL_URL=""
+          for ATTEMPT in 1 2 3 4 5; do
+            echo "Starting Cloudflare Quick Tunnel attempt $ATTEMPT/5..."
+            : > "$LOG_DIR/cloudflared.log"
+            setsid "$CLOUDFLARED" tunnel --no-autoupdate \
+              --url "http://127.0.0.1:${SERVE_EMU_PORT}" \
+              > "$LOG_DIR/cloudflared.log" 2>&1 &
+            PID=$!
+            echo "$PID" > "$RUNNER_TEMP/cloudflared.pid"
+            for i in $(seq 1 60); do
+              TUNNEL_URL="$(grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$LOG_DIR/cloudflared.log" | head -n 1 || true)"
+              if [[ -n "$TUNNEL_URL" ]] && curl -fsS --max-time 10 \
+                -H "Authorization: Bearer $SERVE_EMU_TOKEN" "$TUNNEL_URL/health" \
+                > "$RUNNER_TEMP/tunnel-health.json" 2>/dev/null; then break; fi
+              if ! kill -0 "$PID" 2>/dev/null; then break; fi
+              sleep 2
+            done
+            if [[ -n "$TUNNEL_URL" ]] && curl -fsS --max-time 10 \
+              -H "Authorization: Bearer $SERVE_EMU_TOKEN" "$TUNNEL_URL/health" >/dev/null 2>&1; then
+              break
+            fi
+            echo "Tunnel attempt $ATTEMPT failed."
+            tail -n 80 "$LOG_DIR/cloudflared.log" || true
+            kill -- "-$PID" 2>/dev/null || true
+            kill "$PID" 2>/dev/null || true
+            TUNNEL_URL=""
+            (( ATTEMPT == 5 )) || sleep 20
+          done
+          [[ -n "$TUNNEL_URL" ]] || { echo "::error::Could not establish a healthy Cloudflare Quick Tunnel."; exit 1; }
+          echo "TUNNEL_URL=$TUNNEL_URL" >> "$GITHUB_ENV"
+          {
+            echo "## Bazaar Android Emulator"
+            echo
+            echo "**Status:** Online"
+            echo
+            echo "**Android image:** Official Google Play system image (API $ANDROID_API), unmodified and non-rooted"
+            echo
+            echo "**Integrity note:** This is an official, non-rooted emulator. No device identity spoofing or anti-detection bypass is applied."
+            echo
+            echo "**Data path:** Bazaar and Winzy run inside this GitHub runner. Use one browser connection to avoid a second copy of the remote screen stream."
+            echo
+            echo "**Install rule:** Open the Winzy listing already loaded in Bazaar, tap Install there, and the workflow will detect the Bazaar-installed package and launch it. The workflow never sideloads Winzy."
+            echo
+            echo "**Stream cap:** 1.5 Mbps, up to 1024 pixels and 24 FPS. The video app's own source bitrate is controlled inside that app."
+            echo
+            echo "**Browser URL:** $TUNNEL_URL"
+            echo
+            echo 'Open with the token query parameter (replace the placeholder with your GitHub secret):'
+            echo
+            echo '```text'
+            echo "$TUNNEL_URL/?token=YOUR_SERVE_EMU_TOKEN"
+            echo '```'
+            echo
+            echo "**Bazaar package:** $BAZAAR_PACKAGE"
+            echo
+            echo "**Target app:** $APP_PACKAGE"
+            echo
+            echo "**Target install method:** Bazaar UI only (no target APK sideload)"
+            echo
+            echo "**Android image:** API $ANDROID_API Google Play x86_64"
+            echo
+            echo "**Device:** $EMULATOR_SERIAL"
+            echo
+            echo "**Session:** $((SESSION_SECONDS / 60)) minutes"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Cloudflare tunnel is online: $TUNNEL_URL"
 
-          # --link-only returns the temporary official Bazaar CDN URL without
-          # relying on parsing human-readable resolver output.
-          DOWNLOAD_URL="$(npx --yes bazaar-dl@latest com.farsitel.bazaar --sdk 30 --link-only)"
-          DOWNLOAD_URL="$(printf '%s' "$DOWNLOAD_URL" | tr -d '\r\n')"
-
-          if [[ -z "$DOWNLOAD_URL" || "$DOWNLOAD_URL" != https://* ]]; then
-            echo '::error::Bazaar resolver did not return a valid HTTPS CDN URL.'
-            exit 1
-          fi
-
-          curl -fL --retry 4 --retry-delay 2 --retry-all-errors \
-            "$DOWNLOAD_URL" -o artifacts/bazaar.apk
-          test -s artifacts/bazaar.apk
-          unzip -tq artifacts/bazaar.apk
-          sha256sum artifacts/bazaar.apk > artifacts/bazaar-sha256.txt
-          echo 'Bazaar APK downloaded; Winzy itself is not downloaded or sideloaded.'
-
-      - name: Enable KVM
+      - name: Keep emulator online, detect Bazaar install, and launch Winzy
         shell: bash
+        env:
+          SERVE_EMU_TOKEN: ${{ secrets.SERVE_EMU_TOKEN }}
+          LOG_DIR: ${{ runner.temp }}/android-logs
         run: |
-          set -Eeuo pipefail
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
-            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          if [[ -e /dev/kvm ]]; then
-            sudo chmod 666 /dev/kvm || true
-          fi
+          set -euo pipefail
+          mkdir -p "$LOG_DIR"
+          END_TIME=$(( $(date +%s) + SESSION_SECONDS ))
+          ELAPSED=0
+          TARGET_LAUNCH_HANDLED=0
+          TARGET_INSTALL_SEEN=0
+          echo "Emulator URL: $TUNNEL_URL"
+          echo "Target package: $APP_PACKAGE"
+          echo "Install it from the Bazaar screen; automatic package detection is active."
+          echo "Session duration: $((SESSION_SECONDS / 60)) minutes"
 
-      - name: Boot official Google Play emulator and run browser session
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 30
-          target: google_apis_playstore
-          arch: x86_64
-          profile: pixel_2
-          cores: 4
-          ram-size: 4096M
-          heap-size: 512M
-          disk-size: 8G
-          emulator-port: 5554
-          emulator-boot-timeout: 600
-          force-avd-creation: true
-          disable-animations: true
-          disable-spellchecker: true
-          enable-hw-keyboard: true
-          # Keep emulator audio enabled; do not pass -noaudio.
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-boot-anim
-          script: |
-            set -Eeuo pipefail
-            mkdir -p artifacts
+          while (( $(date +%s) < END_TIME )); do
+            sleep 10
+            ELAPSED=$((ELAPSED + 10))
+            adb -s "$EMULATOR_SERIAL" get-state >/dev/null 2>&1 || { echo "::error::Emulator disconnected."; exit 1; }
+            kill -0 "$(cat "$RUNNER_TEMP/serve-emu.pid")" 2>/dev/null || { echo "::error::serve-emu stopped."; exit 1; }
+            kill -0 "$(cat "$RUNNER_TEMP/cloudflared.pid")" 2>/dev/null || { echo "::error::Cloudflare tunnel stopped."; exit 1; }
 
-            case "$STREAM_PROFILE" in
-              low)
-                STREAM_BITRATE=450000
-                STREAM_FPS=15
-                STREAM_MAX_SIZE=720
-                ;;
-              balanced)
-                STREAM_BITRATE=850000
-                STREAM_FPS=20
-                STREAM_MAX_SIZE=900
-                ;;
-              high)
-                STREAM_BITRATE=1500000
-                STREAM_FPS=24
-                STREAM_MAX_SIZE=1024
-                ;;
-              *)
-                echo "::error::Unknown stream profile: $STREAM_PROFILE"
-                exit 1
-                ;;
-            esac
+            if [[ "$TARGET_LAUNCH_HANDLED" != 1 ]]; then
+              TARGET_PATHS="$(adb -s "$EMULATOR_SERIAL" shell pm path "$APP_PACKAGE" 2>/dev/null | tr -d '\r' || true)"
+              if grep -q '^package:' <<< "$TARGET_PATHS"; then
+                TARGET_INSTALL_SEEN=1
+                TARGET_LAUNCH_HANDLED=1
+                printf '%s\n' "$TARGET_PATHS" | tee "$LOG_DIR/target-installed-apk-paths.txt"
+                adb -s "$EMULATOR_SERIAL" shell dumpsys package "$APP_PACKAGE" > "$LOG_DIR/target-package.txt" 2>&1 || true
+                adb -s "$EMULATOR_SERIAL" shell pm list packages -i | grep -F "$APP_PACKAGE" > "$LOG_DIR/target-install-source.txt" 2>&1 || true
+                adb -s "$EMULATOR_SERIAL" shell cmd package resolve-activity --brief "$APP_PACKAGE" > "$LOG_DIR/target-resolved-launcher.txt" 2>&1 || true
+                adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abilist > "$LOG_DIR/target-device-abilist.txt" 2>&1 || true
+                adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abi > "$LOG_DIR/target-device-primary-abi.txt" 2>&1 || true
 
-            # Use exactly one emulator started by android-emulator-runner.
-            SERIAL="$(adb devices | awk 'NR > 1 && $2 == "device" && $1 ~ /^emulator-/ {print $1; exit}')"
-            if [[ -z "$SERIAL" ]]; then
-              echo '::error::No booted Android emulator was found.'
-              adb devices -l | tee artifacts/adb-devices.txt
-              exit 1
-            fi
-            ADB=(adb -s "$SERIAL")
-            printf '%s\n' "$SERIAL" > artifacts/emulator-serial.txt
-            adb devices -l > artifacts/adb-devices.txt
+                # Pull only the installed APK split files for read-only ZIP inspection.
+                # This does not install, modify, or re-sign the target application.
+                INSPECT_DIR="$RUNNER_TEMP/target-apk-inspection"
+                rm -rf "$INSPECT_DIR"
+                mkdir -p "$INSPECT_DIR"
+                INDEX=0
+                while IFS= read -r REMOTE_LINE; do
+                  [[ "$REMOTE_LINE" == package:* ]] || continue
+                  REMOTE_APK="${REMOTE_LINE#package:}"
+                  INDEX=$((INDEX + 1))
+                  adb -s "$EMULATOR_SERIAL" pull "$REMOTE_APK" "$INSPECT_DIR/split-${INDEX}.apk" >> "$LOG_DIR/target-apk-pull.log" 2>&1 || true
+                done <<< "$TARGET_PATHS"
+                python3 - "$INSPECT_DIR" "$LOG_DIR/target-native-libraries.txt" <<'PY'
+          import pathlib, sys, zipfile
+          root = pathlib.Path(sys.argv[1])
+          report = pathlib.Path(sys.argv[2])
+          libraries = {}
+          apk_count = 0
+          for apk in sorted(root.glob('*.apk')):
+              apk_count += 1
+              try:
+                  with zipfile.ZipFile(apk) as zf:
+                      for name in zf.namelist():
+                          if not name.startswith('lib/') or not name.endswith('.so'):
+                              continue
+                          parts = name.split('/')
+                          if len(parts) == 3:
+                              libraries.setdefault(parts[1], set()).add(parts[2])
+              except Exception as exc:
+                  print(f'WARNING: could not inspect {apk.name}: {exc}')
+          lines = [f'Pulled APK split files: {apk_count}']
+          if not libraries:
+              lines.append('No native .so libraries were found in the installed APK splits.')
+          for abi in sorted(libraries):
+              lines.append(f'[{abi}]')
+              for lib in sorted(libraries[abi]):
+                  lines.append(f'  {lib}')
+          found = {abi for abi, libs in libraries.items() if 'libreactnative.so' in libs}
+          lines.append('libreactnative.so ABI(s): ' + (', '.join(sorted(found)) if found else 'NOT PRESENT in any pulled split'))
+          lines.append('x86_64 libreactnative.so: ' + ('YES' if 'x86_64' in found else 'NO'))
+          lines.append('arm64-v8a libreactnative.so: ' + ('YES' if 'arm64-v8a' in found else 'NO'))
+          report.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+          print(report.read_text(encoding='utf-8'))
+          PY
+                rm -rf "$INSPECT_DIR"
 
-            echo 'Waiting for Android boot completion...'
-            "${ADB[@]}" wait-for-device
-            BOOT_OK=0
-            for _ in $(seq 1 180); do
-              BOOT_STATE="$("${ADB[@]}" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')"
-              if [[ "$BOOT_STATE" == '1' ]]; then
-                BOOT_OK=1
-                break
-              fi
-              sleep 2
-            done
-            if [[ "$BOOT_OK" != '1' ]]; then
-              echo '::error::Android did not finish booting.'
-              "${ADB[@]}" logcat -d -t 3000 > artifacts/boot-failure-logcat.txt || true
-              exit 1
-            fi
-
-            # Record the stock image and ABI state. No build properties are spoofed.
-            {
-              echo "serial=$SERIAL"
-              echo "sdk=$("${ADB[@]}" shell getprop ro.build.version.sdk | tr -d '\r')"
-              echo "android=$("${ADB[@]}" shell getprop ro.build.version.release | tr -d '\r')"
-              echo "abi=$("${ADB[@]}" shell getprop ro.product.cpu.abi | tr -d '\r')"
-              echo "abilist=$("${ADB[@]}" shell getprop ro.product.cpu.abilist | tr -d '\r')"
-              echo "abilist32=$("${ADB[@]}" shell getprop ro.product.cpu.abilist32 | tr -d '\r')"
-              echo "abilist64=$("${ADB[@]}" shell getprop ro.product.cpu.abilist64 | tr -d '\r')"
-              echo "fingerprint=$("${ADB[@]}" shell getprop ro.build.fingerprint | tr -d '\r')"
-              echo "debuggable=$("${ADB[@]}" shell getprop ro.debuggable | tr -d '\r')"
-              echo "secure=$("${ADB[@]}" shell getprop ro.secure | tr -d '\r')"
-              echo "display=$("${ADB[@]}" shell wm size | tr -d '\r')"
-              echo "density=$("${ADB[@]}" shell wm density | tr -d '\r')"
-            } > artifacts/device-info.txt
-
-            # Keep the display awake and make touch response more consistent.
-            "${ADB[@]}" shell svc power stayon true || true
-            "${ADB[@]}" shell settings put system screen_off_timeout 2147483647 || true
-            "${ADB[@]}" shell settings put global window_animation_scale 0 || true
-            "${ADB[@]}" shell settings put global transition_animation_scale 0 || true
-            "${ADB[@]}" shell settings put global animator_duration_scale 0 || true
-
-            # Keep relevant warnings/errors while avoiding an unbounded verbose log.
-            "${ADB[@]}" logcat -G 8M || true
-            "${ADB[@]}" logcat -c || true
-            "${ADB[@]}" logcat -v threadtime '*:W' AndroidRuntime:E SoLoader:V ReactNative:V \
-              ActivityManager:I PackageInstaller:I PackageManager:I \
-              > artifacts/live-logcat.txt 2>&1 &
-            LOGCAT_PID=$!
-
-            SERVE_PID=''
-            TUNNEL_PID=''
-            cleanup() {
-              set +e
-              if [[ -n "${LOGCAT_PID:-}" ]]; then kill "$LOGCAT_PID" 2>/dev/null; fi
-              if [[ -n "${TUNNEL_PID:-}" ]]; then kill "$TUNNEL_PID" 2>/dev/null; fi
-              if [[ -n "${SERVE_PID:-}" ]]; then kill "$SERVE_PID" 2>/dev/null; fi
-            }
-            trap cleanup EXIT
-
-            # Bootstrap Cafe Bazaar only. Winzy is installed manually inside Bazaar.
-            echo 'Installing Cafe Bazaar bootstrap app...'
-            "${ADB[@]}" install -r artifacts/bazaar.apk | tee artifacts/bazaar-install.txt
-            BAZAAR_PATHS="$("${ADB[@]}" shell pm path "$BAZAAR_PACKAGE" | tr -d '\r')"
-            if ! grep -q '^package:' <<< "$BAZAAR_PATHS"; then
-              echo '::error::Cafe Bazaar package was not installed successfully.'
-              exit 1
-            fi
-            printf '%s\n' "$BAZAAR_PATHS" > artifacts/bazaar-apk-paths.txt
-            "${ADB[@]}" shell dumpsys package "$BAZAAR_PACKAGE" \
-              | grep -E 'versionName=|versionCode=|firstInstallTime=|lastUpdateTime=' \
-              > artifacts/bazaar-version.txt || true
-            rm -f artifacts/bazaar.apk
-
-            # One token-protected browser stream for the single emulator.
-            SERVE_TOKEN="$(openssl rand -hex 32)"
-            echo "::add-mask::$SERVE_TOKEN"
-            bunx serve-emu@latest -s "$SERIAL" -p 3300 --host 127.0.0.1 \
-              --token "$SERVE_TOKEN" \
-              --max-devices 1 \
-              --max-fps "$STREAM_FPS" \
-              --bit-rate "$STREAM_BITRATE" \
-              --max-size "$STREAM_MAX_SIZE" \
-              > artifacts/serve-emu.log 2>&1 &
-            SERVE_PID=$!
-
-            echo 'Waiting for serve-emu health endpoint...'
-            SERVE_OK=0
-            for _ in $(seq 1 90); do
-              if curl -fsS http://127.0.0.1:3300/health > artifacts/serve-emu-health.json 2>/dev/null; then
-                SERVE_OK=1
-                break
-              fi
-              if ! kill -0 "$SERVE_PID" 2>/dev/null; then
-                echo '::error::serve-emu exited during startup.'
-                cat artifacts/serve-emu.log || true
-                exit 1
-              fi
-              sleep 2
-            done
-            if [[ "$SERVE_OK" != '1' ]]; then
-              echo '::error::serve-emu did not become healthy.'
-              cat artifacts/serve-emu.log || true
-              exit 1
-            fi
-
-            # One Cloudflare Quick Tunnel. HTTP/2 avoids the QUIC/UDP path.
-            cloudflared tunnel --no-autoupdate --protocol http2 \
-              --url http://127.0.0.1:3300 \
-              > artifacts/cloudflared.log 2>&1 &
-            TUNNEL_PID=$!
-
-            TUNNEL_URL=''
-            for _ in $(seq 1 120); do
-              TUNNEL_URL="$(grep -Eo 'https://[A-Za-z0-9-]+\.trycloudflare\.com' \
-                artifacts/cloudflared.log | head -n 1 || true)"
-              if [[ -n "$TUNNEL_URL" ]]; then break; fi
-              if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
-                echo '::error::cloudflared exited before creating a Quick Tunnel.'
-                cat artifacts/cloudflared.log || true
-                exit 1
-              fi
-              sleep 2
-            done
-            if [[ -z "$TUNNEL_URL" ]]; then
-              if grep -Eqi '429|rate.?limit|too many' artifacts/cloudflared.log; then
-                echo '::error::Cloudflare Quick Tunnel was rate-limited (HTTP 429). Do not keep retrying this run; try a later run or use a named Cloudflare Tunnel.'
-              else
-                echo '::error::No trycloudflare.com URL was created. See the Cloudflare tunnel log.'
-              fi
-              cat artifacts/cloudflared.log || true
-              exit 1
-            fi
-
-            SESSION_URL="${TUNNEL_URL}/?token=${SERVE_TOKEN}"
-            {
-              echo '# Android emulator is ready'
-              echo
-              echo "**Open this link in one browser tab:** [Open emulator](${SESSION_URL})"
-              echo
-              echo "- Emulator: \`$SERIAL\`"
-              echo '- Android image: API 30 / Google Play / x86_64'
-              echo "- Stream profile: \`$STREAM_PROFILE\` (${STREAM_BITRATE} bit/s, ${STREAM_FPS} FPS, max ${STREAM_MAX_SIZE}px)"
-              echo "- Session duration: ${SESSION_MINUTES} minutes"
-              echo
-              echo '**Install step:** In the emulator, open Cafe Bazaar, search for `Winzy`, and install it there. Approve Android’s install confirmation if it appears. The workflow waits for `com.winzy.app`, records the installer source, checks the installed APK splits/native libraries, and then attempts one launch.'
-              echo
-              echo '> The link is a password. Anyone who can access this run summary may be able to control the emulator; do not share it.'
-            } >> "$GITHUB_STEP_SUMMARY"
-
-            echo 'Opening Cafe Bazaar in the emulator...'
-            "${ADB[@]}" shell monkey -p "$BAZAAR_PACKAGE" 1 \
-              2>&1 | tee artifacts/bazaar-launch.txt || true
-
-            SESSION_SECONDS=$((SESSION_MINUTES * 60))
-            SESSION_END=$((SECONDS + SESSION_SECONDS))
-            WINZY_HANDLED=0
-            echo 'Waiting for Winzy to be installed from Cafe Bazaar...'
-
-            while (( SECONDS < SESSION_END )); do
-              if [[ "$WINZY_HANDLED" == '0' ]]; then
-                WINZY_PATHS="$("${ADB[@]}" shell pm path "$WINZY_PACKAGE" 2>/dev/null | tr -d '\r' || true)"
-                if grep -q '^package:' <<< "$WINZY_PATHS"; then
-                  WINZY_HANDLED=1
-                  echo 'Winzy package detected. Collecting installation and ABI diagnostics.'
-
-                  printf '%s\n' "$WINZY_PATHS" > artifacts/winzy-apk-paths.txt
-                  "${ADB[@]}" shell pm list packages -i "$WINZY_PACKAGE" \
-                    > artifacts/winzy-install-source.txt 2>&1 || true
-                  "${ADB[@]}" shell dumpsys package "$WINZY_PACKAGE" \
-                    > artifacts/winzy-package-dump.txt 2>&1 || true
-
-                  {
-                    echo "abi=$("${ADB[@]}" shell getprop ro.product.cpu.abi | tr -d '\r')"
-                    echo "abilist=$("${ADB[@]}" shell getprop ro.product.cpu.abilist | tr -d '\r')"
-                    echo "abilist32=$("${ADB[@]}" shell getprop ro.product.cpu.abilist32 | tr -d '\r')"
-                    echo "abilist64=$("${ADB[@]}" shell getprop ro.product.cpu.abilist64 | tr -d '\r')"
-                  } > artifacts/winzy-device-abi.txt
-
-                  # Inspect the exact base/split APKs Android installed from Bazaar.
-                  TEMP_APK_DIR="$(mktemp -d)"
-                  NATIVE_REPORT=artifacts/winzy-native-libraries.txt
-                  REACT_NATIVE_REPORT=artifacts/winzy-reactnative-check.txt
-                  : > "$NATIVE_REPORT"
-                  : > "$REACT_NATIVE_REPORT"
-                  mapfile -t REMOTE_APKS < <(printf '%s\n' "$WINZY_PATHS" | sed -n 's/^package://p')
-                  for REMOTE_APK in "${REMOTE_APKS[@]}"; do
-                    [[ -z "$REMOTE_APK" ]] && continue
-                    LOCAL_APK="$TEMP_APK_DIR/$(basename "$REMOTE_APK")"
-                    echo "APK: $(basename "$REMOTE_APK")" >> "$NATIVE_REPORT"
-                    if "${ADB[@]}" pull "$REMOTE_APK" "$LOCAL_APK" \
-                      >> artifacts/winzy-apk-pull.txt 2>&1; then
-                      sha256sum "$LOCAL_APK" >> artifacts/winzy-installed-apk-sha256.txt
-                      LIB_LIST="$(unzip -Z1 "$LOCAL_APK" 2>/dev/null | grep -E '^lib/[^/]+/[^/]+\.so$' || true)"
-                      if [[ -n "$LIB_LIST" ]]; then
-                        printf '%s\n' "$LIB_LIST" >> "$NATIVE_REPORT"
-                      else
-                        echo '  (no native .so files in this APK)' >> "$NATIVE_REPORT"
-                      fi
-                      MATCHES="$(grep -E '^lib/[^/]+/libreactnative\.so$' <<< "$LIB_LIST" || true)"
-                      if [[ -n "$MATCHES" ]]; then
-                        printf 'FOUND in %s:\n%s\n' "$(basename "$REMOTE_APK")" "$MATCHES" \
-                          >> "$REACT_NATIVE_REPORT"
-                      fi
-                    else
-                      echo "Could not pull: $REMOTE_APK" >> "$NATIVE_REPORT"
-                    fi
-                  done
-                  if ! grep -q '^FOUND in ' "$REACT_NATIVE_REPORT"; then
-                    echo 'libreactnative.so was not found in any pulled installed base/split APK.' \
-                      > "$REACT_NATIVE_REPORT"
+                # Use the resolved launcher unless the caller supplied an exact override.
+                TARGET_COMPONENT=""
+                if [[ -n "${APP_ACTIVITY:-}" ]]; then
+                  ACTIVITY="$APP_ACTIVITY"
+                  if [[ "$ACTIVITY" == .* ]]; then
+                    ACTIVITY="${APP_PACKAGE}${ACTIVITY}"
+                  elif [[ "$ACTIVITY" != *.* ]]; then
+                    ACTIVITY="${APP_PACKAGE}.${ACTIVITY}"
                   fi
-                  rm -rf "$TEMP_APK_DIR"
-
-                  # Try one normal launcher start only after Bazaar has installed the package.
-                  "${ADB[@]}" shell monkey -p "$WINZY_PACKAGE" 1 \
-                    2>&1 | tee artifacts/winzy-launch.txt || true
-                  sleep 30
-                  WINZY_PID="$("${ADB[@]}" shell pidof "$WINZY_PACKAGE" 2>/dev/null | tr -d '\r' || true)"
-                  printf '%s\n' "${WINZY_PID:-NOT_RUNNING}" > artifacts/winzy-process.txt
-                  "${ADB[@]}" shell dumpsys activity activities \
-                    > artifacts/activities-after-winzy-launch.txt 2>&1 || true
-                  "${ADB[@]}" exec-out screencap -p \
-                    > artifacts/screen-after-winzy-launch.png 2>/dev/null || true
-
-                  grep -Ei -A 35 -B 5 \
-                    'FATAL EXCEPTION|Process: com\.winzy\.app|libreactnative\.so|UnsatisfiedLinkError|dlopen failed|SoLoader|ReactNativeFeatureFlags' \
-                    artifacts/live-logcat.txt > artifacts/winzy-crash-highlights.txt || true
-
-                  if [[ -z "$WINZY_PID" ]]; then
-                    echo 'Winzy process was not alive 30 seconds after launch. Check crash highlights and native-library report.' \
-                      > artifacts/winzy-launch-status.txt
-                  else
-                    echo "Winzy process remained alive after launch (pid $WINZY_PID)." \
-                      > artifacts/winzy-launch-status.txt
-                  fi
-                  echo 'Winzy launch attempt and package diagnostics completed.'
+                  TARGET_COMPONENT="${APP_PACKAGE}/${ACTIVITY}"
+                else
+                  TARGET_COMPONENT="$(adb -s "$EMULATOR_SERIAL" shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$APP_PACKAGE" 2>/dev/null | tr -d '\r' | grep -E '^[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+' | tail -n 1 || true)"
                 fi
+
+                if [[ -n "$TARGET_COMPONENT" ]]; then
+                  echo "Launching Bazaar-installed target component: $TARGET_COMPONENT"
+                  START_OUTPUT="$(adb -s "$EMULATOR_SERIAL" shell am start -W -n "$TARGET_COMPONENT" 2>&1 | tr -d '\r' || true)"
+                else
+                  echo "No launcher Activity resolved; using Android launcher intent for $APP_PACKAGE."
+                  START_OUTPUT="$(adb -s "$EMULATOR_SERIAL" shell monkey -p "$APP_PACKAGE" -c android.intent.category.LAUNCHER 1 2>&1 | tr -d '\r' || true)"
+                fi
+                printf '%s\n' "$START_OUTPUT" | tee "$LOG_DIR/target-launch.log"
+                sleep 10
+                adb -s "$EMULATOR_SERIAL" shell pidof "$APP_PACKAGE" > "$LOG_DIR/target-pid-after-launch.txt" 2>&1 || true
+                adb -s "$EMULATOR_SERIAL" shell dumpsys activity activities > "$LOG_DIR/target-activities-after-launch.txt" 2>&1 || true
+                adb -s "$EMULATOR_SERIAL" exec-out screencap -p > "$LOG_DIR/target-after-launch.png" 2>/dev/null || true
+                adb -s "$EMULATOR_SERIAL" logcat -d -b crash -v threadtime -t 3000 > "$LOG_DIR/target-crash-after-launch.txt" 2>&1 || true
+
+                if grep -q 'com.facebook.soloader.*couldn.t find DSO to load: libreactnative.so' "$LOG_DIR/target-crash-after-launch.txt" "$LOG_DIR/live-logcat.txt" 2>/dev/null; then
+                  cat > "$LOG_DIR/target-root-cause.txt" <<'EOF'
+          Winzy launched from a Bazaar-installed package but crashed while React Native tried to load libreactnative.so.
+          Compare target-native-libraries.txt with target-device-abilist.txt.
+          If the library exists only for arm64-v8a and not x86_64, the app's native ABI split does not match this x86_64 emulator.
+          If the library is absent for every ABI, the installed Bazaar delivery is missing the React Native native library.
+          If x86_64 is present but SoLoader still cannot find it, the crash is consistent with a split/direct-APK native-library loading problem.
+          The workflow does not patch, re-sign, sideload, or spoof the target app.
+          EOF
+                  echo "::warning::Winzy reproduced the libreactnative.so failure. Native-library/ABI evidence has been saved."
+                elif grep -Eiq 'FATAL EXCEPTION|AndroidRuntime' "$LOG_DIR/target-crash-after-launch.txt"; then
+                  echo "::warning::Winzy crashed after launch. See target-crash-after-launch.txt and the captured logs."
+                else
+                  echo "Target app launch was attempted; inspect target-pid-after-launch.txt and target-after-launch.png."
+                fi
+                echo "Target package detected and launch attempt completed." | tee "$LOG_DIR/target-install-launch-status.txt"
               fi
-              sleep 8
-            done
-
-            # Final state and Android crash buffers.
-            "${ADB[@]}" shell pm list packages -3 > artifacts/third-party-packages.txt || true
-            "${ADB[@]}" shell dumpsys activity activities > artifacts/final-activity-state.txt 2>&1 || true
-            "${ADB[@]}" shell dumpsys dropbox --print data_app_crash \
-              > artifacts/dropbox-data-app-crash.txt 2>&1 || true
-            "${ADB[@]}" logcat -d -b crash -v threadtime \
-              > artifacts/crash-buffer.txt 2>&1 || true
-            "${ADB[@]}" exec-out screencap -p > artifacts/final-screen.png 2>/dev/null || true
-
-            grep -Ei -A 35 -B 5 \
-              'FATAL EXCEPTION|Process: com\.winzy\.app|libreactnative\.so|UnsatisfiedLinkError|dlopen failed|SoLoader|ReactNativeFeatureFlags' \
-              artifacts/live-logcat.txt > artifacts/winzy-crash-highlights.txt || true
-
-            if [[ "$WINZY_HANDLED" == '0' ]]; then
-              echo 'Winzy was not detected as installed before this session ended. Install it from Cafe Bazaar while the session is active.' \
-                > artifacts/winzy-install-status.txt
-              {
-                echo
-                echo '**Session ended without detecting Winzy.** The app must be installed from inside Cafe Bazaar before the selected session duration expires.'
-              } >> "$GITHUB_STEP_SUMMARY"
-            else
-              echo 'Winzy installation was detected; installer metadata, APK split contents, launch status, and crash logs were recorded.' \
-                > artifacts/winzy-install-status.txt
             fi
 
-            echo 'Session finished; diagnostics are ready for artifact upload.'
+            if (( ELAPSED % 60 == 0 )); then
+              curl -fsS --max-time 10 -H "Authorization: Bearer $SERVE_EMU_TOKEN" \
+                "http://127.0.0.1:${SERVE_EMU_PORT}/health" >/dev/null
+              echo "Session active: $((ELAPSED / 60)) minute(s) elapsed; target_installed=$TARGET_INSTALL_SEEN."
+            fi
+          done
 
-      - name: Upload emulator diagnostics
+          if [[ "$TARGET_INSTALL_SEEN" != 1 ]]; then
+            echo "Winzy was not detected as installed during this session. Install it from the open Bazaar listing, then rerun the workflow if needed." | tee "$LOG_DIR/target-install-launch-status.txt"
+          fi
+          echo "Session duration completed."
+
+      - name: Collect diagnostics
+        if: always()
+        shell: bash
+        env:
+          SERVE_EMU_TOKEN: ${{ secrets.SERVE_EMU_TOKEN }}
+          LOG_DIR: ${{ runner.temp }}/android-logs
+        run: |
+          set +e
+          mkdir -p "$LOG_DIR"
+          timeout 30s adb devices -l > "$LOG_DIR/adb-devices.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell getprop > "$LOG_DIR/android-properties.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell pm path com.android.vending > "$LOG_DIR/google-play-store-path.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell pm path com.google.android.gms > "$LOG_DIR/google-play-services-path.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell pm list packages -3 -f > "$LOG_DIR/installed-third-party-packages.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell dumpsys activity activities > "$LOG_DIR/activity-info.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell dumpsys activity top > "$LOG_DIR/foreground-activity.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell dumpsys activity lastanr > "$LOG_DIR/last-anr.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell dumpsys window > "$LOG_DIR/window-info.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell dumpsys input > "$LOG_DIR/input-info.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell dumpsys package "$BAZAAR_PACKAGE" > "$LOG_DIR/bazaar-package-final.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell cmd package resolve-activity --brief "$BAZAAR_PACKAGE" > "$LOG_DIR/bazaar-resolved-activity-final.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell pidof "$BAZAAR_PACKAGE" > "$LOG_DIR/bazaar-pid-final.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell pm path "$APP_PACKAGE" > "$LOG_DIR/target-apk-paths-final.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell dumpsys package "$APP_PACKAGE" > "$LOG_DIR/target-package-final.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell cmd package resolve-activity --brief "$APP_PACKAGE" > "$LOG_DIR/target-resolved-launcher-final.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell pidof "$APP_PACKAGE" > "$LOG_DIR/target-pid-final.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell pm list packages -i | grep -F "$APP_PACKAGE" > "$LOG_DIR/target-installer-final.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" exec-out screencap -p > "$LOG_DIR/final-screen.png" 2>/dev/null
+          timeout 45s adb -s "$EMULATOR_SERIAL" logcat -d -b all -v threadtime -t 30000 > "$LOG_DIR/logcat-buffer.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" logcat -d -b crash -v threadtime -t 10000 > "$LOG_DIR/crash-buffer.txt" 2>&1
+          if [[ -f "$LOG_DIR/live-logcat.txt" ]]; then
+            grep -iE 'FATAL EXCEPTION|Fatal signal|Process:|ANR in|am_crash|UnsatisfiedLinkError|dlopen failed|NoClassDefFoundError|ClassNotFoundException|SIGABRT|SIGSEGV|AndroidRuntime|MediaDrm|Widevine|MediaCodec' \
+              "$LOG_DIR/live-logcat.txt" | tail -n 800 > "$LOG_DIR/crash-and-media-highlights.txt" || true
+          fi
+          # Android DropBox keeps structured crash and ANR reports beyond the short logcat ring buffer.
+          for TAG in data_app_crash data_app_native_crash system_app_crash system_app_native_crash anr; do
+            timeout 20s adb -s "$EMULATOR_SERIAL" shell dumpsys dropbox --print "$TAG" \
+              > "$LOG_DIR/dropbox-${TAG}.txt" 2>&1 || true
+          done
+          # Save package metadata for apps installed interactively from Bazaar.
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell pm list packages -3 \
+            | tr -d '\r' | sed 's/^package://' > "$LOG_DIR/third-party-package-names.txt"
+          while IFS= read -r PKG; do
+            [[ -n "$PKG" ]] || continue
+            SAFE_NAME="$(printf '%s' "$PKG" | sed 's/[^A-Za-z0-9._-]/_/g')"
+            timeout 15s adb -s "$EMULATOR_SERIAL" shell dumpsys package "$PKG" \
+              > "$LOG_DIR/package-${SAFE_NAME}.txt" 2>&1 || true
+            timeout 15s adb -s "$EMULATOR_SERIAL" shell pm path "$PKG" \
+              > "$LOG_DIR/apk-paths-${SAFE_NAME}.txt" 2>&1 || true
+          done < "$LOG_DIR/third-party-package-names.txt"
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abilist > "$LOG_DIR/final-device-abilist.txt" 2>&1
+          timeout 30s adb -s "$EMULATOR_SERIAL" shell getprop ro.product.cpu.abi > "$LOG_DIR/final-device-primary-abi.txt" 2>&1
+          [[ -f "$RUNNER_TEMP/serve-emu-health.json" ]] && cp "$RUNNER_TEMP/serve-emu-health.json" "$LOG_DIR/serve-emu-health.json"
+          [[ -f "$RUNNER_TEMP/tunnel-health.json" ]] && cp "$RUNNER_TEMP/tunnel-health.json" "$LOG_DIR/tunnel-health.json"
+          python3 - "$SERVE_EMU_TOKEN" "$LOG_DIR" <<'PY'
+          import pathlib, sys
+          token, root = sys.argv[1], pathlib.Path(sys.argv[2])
+          if token:
+              for path in root.rglob('*'):
+                  if not path.is_file():
+                      continue
+                  try:
+                      data = path.read_text(encoding='utf-8')
+                  except Exception:
+                      continue
+                  if token in data:
+                      path.write_text(data.replace(token, '[REDACTED]'), encoding='utf-8')
+          print('Diagnostic token redaction completed.')
+          PY
+          find "$LOG_DIR" -maxdepth 1 -type f -printf '%f\n' | sort
+
+      - name: Upload diagnostic logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: winzy-bazaar-browser-diagnostics
-          path: artifacts/
+          name: bazaar-winzy-api36-diagnostics-${{ github.run_number }}
+          path: ${{ runner.temp }}/android-logs/
           if-no-files-found: warn
-          retention-days: 3
-          compression-level: 6
+          retention-days: 7
+
+      - name: Stop emulator and background services
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          for FILE in "$RUNNER_TEMP/cloudflared.pid" "$RUNNER_TEMP/serve-emu.pid" "$RUNNER_TEMP/logcat.pid" "$RUNNER_TEMP/emulator.pid"; do
+            [[ -f "$FILE" ]] || continue
+            PID="$(cat "$FILE")"
+            [[ "$PID" =~ ^[0-9]+$ ]] || continue
+            kill -TERM -- "-$PID" 2>/dev/null || true
+            kill -TERM "$PID" 2>/dev/null || true
+          done
+          adb emu kill || true
+          echo "Cleanup completed."
