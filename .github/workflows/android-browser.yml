@@ -1,4 +1,4 @@
-name: Bazaar Android Emulator (GitHub Linux) - Bazaar-only Winzy native-library repair
+name: Bazaar Android Emulator (GitHub Linux) - Persistent encrypted Winzy state
 
 on:
   workflow_dispatch:
@@ -39,7 +39,6 @@ permissions:
 
 concurrency:
   group: android-browser-emulator
-  # Let the active session shut down cleanly and save its encrypted userdata image.
   cancel-in-progress: false
 
 jobs:
@@ -81,8 +80,8 @@ jobs:
         run: |
           set -euo pipefail
           [[ -n "${SERVE_EMU_TOKEN:-}" ]] || { echo "::error::Missing SERVE_EMU_TOKEN secret."; exit 1; }
-          [[ -n "${ANDROID_STATE_ENCRYPTION_KEY:-}" ]] || { echo "::error::Missing ANDROID_STATE_ENCRYPTION_KEY secret. Generate a random 48-byte key and add it in GitHub Settings > Secrets and variables > Actions."; exit 1; }
-          (( ${#ANDROID_STATE_ENCRYPTION_KEY} >= 48 )) || { echo "::error::ANDROID_STATE_ENCRYPTION_KEY must be at least 48 characters."; exit 1; }
+          [[ -n "${ANDROID_STATE_ENCRYPTION_KEY:-}" ]] || { echo "::error::Missing ANDROID_STATE_ENCRYPTION_KEY secret; persistent state cannot be restored or saved safely."; exit 1; }
+          (( ${#ANDROID_STATE_ENCRYPTION_KEY} >= 32 )) || { echo "::error::ANDROID_STATE_ENCRYPTION_KEY must be at least 32 characters."; exit 1; }
           (( ${#SERVE_EMU_TOKEN} >= 24 )) || { echo "::error::SERVE_EMU_TOKEN must contain at least 24 characters."; exit 1; }
           [[ "$SERVE_EMU_TOKEN" =~ ^[A-Za-z0-9._~-]+$ ]] || { echo "::error::SERVE_EMU_TOKEN has unsupported characters."; exit 1; }
           [[ "$SESSION_MINUTES" =~ ^[0-9]+$ ]] || { echo "::error::Session duration must be numeric."; exit 1; }
@@ -106,15 +105,29 @@ jobs:
             echo "TARGET_ACTIVITY_INPUT=$TARGET_ACTIVITY_INPUT"
           } >> "$GITHUB_ENV"
           echo "Configuration validated: Bazaar=$BAZAAR_PACKAGE_INPUT target=$TARGET_PACKAGE_INPUT duration=${SESSION_MINUTES}m"
-          echo "Encrypted Android userdata persistence is enabled; encryption key is configured."
 
-      - name: Check KVM acceleration
+      - name: Enable and verify GitHub-hosted Linux KVM permissions
         shell: bash
         run: |
           set -euo pipefail
-          [[ -e /dev/kvm ]] || { echo "::error::KVM is unavailable on this runner."; exit 1; }
-          sudo chmod 666 /dev/kvm || true
-          ls -l /dev/kvm
+          if [[ ! -e /dev/kvm ]]; then
+            echo "::error::This GitHub runner does not expose /dev/kvm. An x86_64 Android emulator cannot start without hardware acceleration."
+            exit 1
+          fi
+          sudo groupadd --force kvm || true
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          sudo chmod 0666 /dev/kvm
+          echo "Runner user: $(id -un)"
+          echo "KVM device: $(stat -c '%A %a %U:%G' /dev/kvm)"
+          python3 - <<'PYKVM'
+          import os
+          fd = os.open('/dev/kvm', os.O_RDWR | os.O_CLOEXEC)
+          os.close(fd)
+          print('KVM read/write open test: PASS')
+          PYKVM
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -135,11 +148,89 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ca-certificates curl wget unzip zip jq python3 procps psmisc git patch zstd \
+            ca-certificates curl wget unzip zip jq python3 python3-cryptography zstd procps psmisc git patch \
             libpulse0 libnss3 libx11-6 libx11-xcb1 libxcb1 libxcomposite1 \
             libxcursor1 libxi6 libxtst6 libasound2t64 libfontconfig1 \
             libglib2.0-0t64 libdbus-1-3 libxkbcommon0 libxkbcommon-x11-0
           sudo ldconfig
+          cat > "$RUNNER_TEMP/android_state_crypto.py" <<'PYCRYPTO'
+          import os, sys, tempfile
+          from pathlib import Path
+          from cryptography.hazmat.primitives import hashes
+          from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+          from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+          MAGIC = b"WZAVD1"
+          AAD = b"Winzy Android AVD persistent state v1"
+          CHUNK = 1024 * 1024
+
+          def derive(secret: str, salt: bytes) -> bytes:
+              if len(secret) < 32:
+                  raise SystemExit("ANDROID_STATE_ENCRYPTION_KEY must be at least 32 characters")
+              return PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=600_000).derive(secret.encode("utf-8"))
+
+          def encrypt(secret: str, source: Path, destination: Path) -> None:
+              salt, nonce = os.urandom(16), os.urandom(12)
+              key = derive(secret, salt)
+              header = MAGIC + salt + nonce
+              enc = Cipher(algorithms.AES(key), modes.GCM(nonce)).encryptor()
+              enc.authenticate_additional_data(AAD + header)
+              destination.parent.mkdir(parents=True, exist_ok=True)
+              tmp = destination.with_suffix(destination.suffix + ".tmp")
+              try:
+                  with source.open("rb") as inp, tmp.open("wb") as out:
+                      out.write(header)
+                      while True:
+                          block = inp.read(CHUNK)
+                          if not block: break
+                          out.write(enc.update(block))
+                      out.write(enc.finalize())
+                      out.write(enc.tag)
+                      out.flush(); os.fsync(out.fileno())
+                  os.replace(tmp, destination)
+              finally:
+                  try: tmp.unlink()
+                  except FileNotFoundError: pass
+
+          def decrypt(secret: str, source: Path, destination: Path) -> None:
+              size = source.stat().st_size
+              header_len = len(MAGIC) + 16 + 12
+              if size < header_len + 16:
+                  raise SystemExit("Encrypted state file is truncated")
+              tmp = destination.with_suffix(destination.suffix + ".tmp")
+              try:
+                  with source.open("rb") as inp:
+                      magic = inp.read(len(MAGIC))
+                      if magic != MAGIC: raise SystemExit("Encrypted state format is not recognized")
+                      salt, nonce = inp.read(16), inp.read(12)
+                      inp.seek(-16, os.SEEK_END); tag = inp.read(16)
+                      ciphertext_len = size - header_len - 16
+                      inp.seek(header_len)
+                      dec = Cipher(algorithms.AES(derive(secret, salt)), modes.GCM(nonce, tag)).decryptor()
+                      dec.authenticate_additional_data(AAD + magic + salt + nonce)
+                      destination.parent.mkdir(parents=True, exist_ok=True)
+                      with tmp.open("wb") as out:
+                          remaining = ciphertext_len
+                          while remaining:
+                              block = inp.read(min(CHUNK, remaining))
+                              if not block: raise SystemExit("Encrypted state file ended unexpectedly")
+                              remaining -= len(block)
+                              out.write(dec.update(block))
+                          out.write(dec.finalize())  # GCM authentication is checked here.
+                          out.flush(); os.fsync(out.fileno())
+                  os.replace(tmp, destination)
+              finally:
+                  try: tmp.unlink()
+                  except FileNotFoundError: pass
+
+          if len(sys.argv) != 4 or sys.argv[1] not in {"encrypt", "decrypt"}:
+              raise SystemExit("Usage: android_state_crypto.py encrypt|decrypt INPUT OUTPUT")
+          mode, input_path, output_path = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+          secret = os.environ.get("ANDROID_STATE_ENCRYPTION_KEY", "")
+          if mode == "encrypt": encrypt(secret, input_path, output_path)
+          else: decrypt(secret, input_path, output_path)
+          print(f"Authenticated AES-256-GCM {mode} completed; secret value was not logged.")
+          PYCRYPTO
 
       - name: Install Android emulator packages
         shell: bash
@@ -155,104 +246,16 @@ jobs:
           echo "$ANDROID_SDK_ROOT/emulator" >> "$GITHUB_PATH"
           "$ANDROID_SDK_ROOT/emulator/emulator" -version
           adb version
-
-      - name: Prepare authenticated Android-state encryption helper
-        shell: bash
-        run: |
-          set -euo pipefail
-          cat > "$RUNNER_TEMP/winzy-state-crypto.cjs" <<'NODE'
-          const fs = require('node:fs');
-          const crypto = require('node:crypto');
-          const [mode, inputPath, outputPath] = process.argv.slice(2);
-          const secret = process.env.ANDROID_STATE_ENCRYPTION_KEY || '';
-          const magic = Buffer.from('WZAVD1\r\n', 'ascii');
-          const aad = Buffer.from('Winzy Android emulator userdata cache v1', 'utf8');
-          if (!['encrypt', 'decrypt'].includes(mode) || !inputPath || !outputPath) {
-            throw new Error('Usage: node winzy-state-crypto.cjs encrypt|decrypt input output');
-          }
-          if (Buffer.byteLength(secret, 'utf8') < 48) {
-            throw new Error('ANDROID_STATE_ENCRYPTION_KEY must contain at least 48 characters.');
-          }
-          const derive = (salt) => crypto.scryptSync(secret, salt, 32, {
-            N: 1 << 15, r: 8, p: 1, maxmem: 128 * 1024 * 1024
-          });
-          if (mode === 'encrypt') {
-            const plaintext = fs.readFileSync(inputPath);
-            const salt = crypto.randomBytes(16);
-            const nonce = crypto.randomBytes(12);
-            const cipher = crypto.createCipheriv('aes-256-gcm', derive(salt), nonce);
-            cipher.setAAD(aad);
-            const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-            const tag = cipher.getAuthTag();
-            fs.writeFileSync(outputPath, Buffer.concat([magic, salt, nonce, tag, ciphertext]), { mode: 0o600 });
-            console.log(`Encrypted emulator state: ${fs.statSync(outputPath).size} bytes (AES-256-GCM).`);
-          } else {
-            const blob = fs.readFileSync(inputPath);
-            const headerLength = magic.length + 16 + 12 + 16;
-            if (blob.length < headerLength || !blob.subarray(0, magic.length).equals(magic)) {
-              throw new Error('Invalid or unsupported encrypted emulator-state archive.');
-            }
-            let offset = magic.length;
-            const salt = blob.subarray(offset, offset += 16);
-            const nonce = blob.subarray(offset, offset += 12);
-            const tag = blob.subarray(offset, offset += 16);
-            const ciphertext = blob.subarray(offset);
-            const decipher = crypto.createDecipheriv('aes-256-gcm', derive(salt), nonce);
-            decipher.setAAD(aad);
-            decipher.setAuthTag(tag);
-            const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-            fs.writeFileSync(outputPath, plaintext, { mode: 0o600 });
-            console.log(`Authenticated emulator-state archive decrypted: ${plaintext.length} bytes.`);
-          }
-          NODE
-          node --check "$RUNNER_TEMP/winzy-state-crypto.cjs"
-
-      - name: Restore latest encrypted Android userdata cache
-        id: winzy_state_cache
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ runner.temp }}/winzy-avd-state-cache/state.age
-          key: winzy-api35-userdata-v1-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            winzy-api35-userdata-v1-
-
-      - name: Decrypt and validate saved Android userdata
-        shell: bash
-        env:
-          ANDROID_STATE_ENCRYPTION_KEY: ${{ secrets.ANDROID_STATE_ENCRYPTION_KEY }}
-        run: |
-          set -euo pipefail
-          STATE_DIR="$RUNNER_TEMP/winzy-avd-state-cache"
-          STATE_ARCHIVE="$STATE_DIR/state.age"
-          RESTORE_DIR="$RUNNER_TEMP/winzy-state-restored"
-          echo "WINZY_STATE_RESTORED=0" >> "$GITHUB_ENV"
-          if [[ ! -s "$STATE_ARCHIVE" ]]; then
-            echo "No previous Android userdata cache was found; this is a clean first run."
-            exit 0
-          fi
-          mkdir -p "$RESTORE_DIR"
-          RAW_ARCHIVE="$RUNNER_TEMP/winzy-avd-state.tar.zst"
-          node "$RUNNER_TEMP/winzy-state-crypto.cjs" decrypt "$STATE_ARCHIVE" "$RAW_ARCHIVE"
-          tar -I 'zstd -d' -xf "$RAW_ARCHIVE" -C "$RESTORE_DIR"
-          rm -f "$RAW_ARCHIVE"
-          [[ -s "$RESTORE_DIR/userdata-qemu.img" ]] || { echo "::error::The restored cache does not contain userdata-qemu.img."; exit 1; }
-          python3 - "$RESTORE_DIR/manifest.json" "$TARGET_PACKAGE_INPUT" "$BAZAAR_PACKAGE_INPUT" <<'PYMANIFEST'
-          import json, pathlib, sys
-          p = pathlib.Path(sys.argv[1])
-          target, bazaar = sys.argv[2:4]
-          if not p.is_file():
-              raise SystemExit('Cached Android userdata manifest is missing.')
-          data = json.loads(p.read_text(encoding='utf-8'))
-          if data.get('schema') != 1 or data.get('android_api') != 35:
-              raise SystemExit('Cached Android userdata schema/API is incompatible.')
-          if data.get('target_package') != target or data.get('bazaar_package') != bazaar:
-              raise SystemExit('Cached userdata belongs to a different app configuration; refusing to restore it.')
-          if not data.get('build_fingerprint'):
-              raise SystemExit('Cached userdata does not contain a verified Android build fingerprint.')
-          print('Validated saved Android userdata metadata: API 35, Bazaar-installed Winzy, fingerprint recorded.')
-          PYMANIFEST
-          echo "WINZY_STATE_RESTORED=1" >> "$GITHUB_ENV"
-          echo "Encrypted Android userdata was restored and authenticated successfully."
+          SYSTEM_IMAGE_PROPERTIES="$ANDROID_SDK_ROOT/$ANDROID_SYSTEM_IMAGE/source.properties"
+          [[ -f "$SYSTEM_IMAGE_PROPERTIES" ]] || { echo "::error::Android system-image source.properties is missing."; exit 1; }
+          SYSTEM_IMAGE_REVISION="$(grep -E '^Pkg.Revision=' "$SYSTEM_IMAGE_PROPERTIES" | head -n 1 | cut -d= -f2- || true)"
+          [[ -n "$SYSTEM_IMAGE_REVISION" ]] || { echo "::error::Could not identify installed Android system-image revision."; exit 1; }
+          STATE_FINGERPRINT="$(printf '%s\n' "$ANDROID_SYSTEM_IMAGE" "$SYSTEM_IMAGE_REVISION" "$AVD_NAME" | sha256sum | cut -d' ' -f1)"
+          {
+            echo "SYSTEM_IMAGE_REVISION=$SYSTEM_IMAGE_REVISION"
+            echo "STATE_FINGERPRINT=$STATE_FINGERPRINT"
+          } >> "$GITHUB_ENV"
+          echo "Android userdata compatibility fingerprint: API=$ANDROID_API revision=$SYSTEM_IMAGE_REVISION hash=$STATE_FINGERPRINT"
 
       - name: Create Android Virtual Device
         shell: bash
@@ -262,22 +265,83 @@ jobs:
             --package "$ANDROID_SYSTEM_IMAGE" --device pixel_2
           test -d "$HOME/.android/avd/${AVD_NAME}.avd"
 
-      - name: Restore Android app installation and login data into AVD
+      - name: Restore most recent encrypted Android state cache
+        id: android-state-cache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/android-state/winzy-avd-state.enc
+          key: ${{ runner.os }}-winzy-avd-encrypted-api35-google-apis-x86_64-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ runner.os }}-winzy-avd-encrypted-api35-google-apis-x86_64-v1-
+
+      - name: Decrypt and restore Android userdata
+        shell: bash
+        env:
+          ANDROID_STATE_ENCRYPTION_KEY: ${{ secrets.ANDROID_STATE_ENCRYPTION_KEY }}
+        run: |
+          set -euo pipefail
+          STATE_ENC="$RUNNER_TEMP/android-state/winzy-avd-state.enc"
+          STATE_BUNDLE="$RUNNER_TEMP/android-state/winzy-avd-state.tar.zst"
+          STATE_STAGE="$RUNNER_TEMP/android-state/restored"
+          AVD_DIR="$HOME/.android/avd/${AVD_NAME}.avd"
+          mkdir -p "$RUNNER_TEMP/android-state"
+          if [[ ! -s "$STATE_ENC" ]]; then
+            echo "No encrypted Android state cache was found. This is a first-run/fresh-state boot."
+            exit 0
+          fi
+          if ! python3 "$RUNNER_TEMP/android_state_crypto.py" decrypt "$STATE_ENC" "$STATE_BUNDLE"; then
+            echo "::warning::Cached Android state could not be authenticated/decrypted. Starting a clean AVD; check that ANDROID_STATE_ENCRYPTION_KEY has not changed."
+            rm -f "$STATE_BUNDLE"
+            exit 0
+          fi
+          rm -rf "$STATE_STAGE"
+          mkdir -p "$STATE_STAGE"
+          if ! tar --zstd -tf "$STATE_BUNDLE" > "$RUNNER_TEMP/android-state/archive-list.txt"; then
+            echo "::warning::Decrypted Android state archive is invalid; ignoring it."
+            exit 0
+          fi
+          while IFS= read -r entry; do
+            case "$entry" in
+              ./|./userdata-qemu.img|./sdcard.img|./config.ini|./state-metadata.txt|userdata-qemu.img|sdcard.img|config.ini|state-metadata.txt) ;;
+              *) echo "::warning::Unexpected entry in Android state archive ($entry); refusing restore."; exit 0 ;;
+            esac
+          done < "$RUNNER_TEMP/android-state/archive-list.txt"
+          tar --zstd -xf "$STATE_BUNDLE" -C "$STATE_STAGE" --no-same-owner
+          if [[ ! -s "$STATE_STAGE/state-metadata.txt" ]] || ! grep -Fxq "fingerprint=$STATE_FINGERPRINT" "$STATE_STAGE/state-metadata.txt"; then
+            echo "::warning::Cached Android userdata belongs to a different Android system-image revision; ignoring it safely."
+            exit 0
+          fi
+          if [[ ! -s "$STATE_STAGE/userdata-qemu.img" ]]; then
+            echo "::warning::Cached state does not contain userdata-qemu.img; starting a clean AVD."
+            exit 0
+          fi
+          cp --sparse=always "$STATE_STAGE/userdata-qemu.img" "$AVD_DIR/userdata-qemu.img"
+          if [[ -s "$STATE_STAGE/sdcard.img" ]]; then
+            cp --sparse=always "$STATE_STAGE/sdcard.img" "$AVD_DIR/sdcard.img"
+          fi
+          if [[ -s "$STATE_STAGE/config.ini" ]]; then
+            cp "$STATE_STAGE/config.ini" "$AVD_DIR/config.ini"
+          fi
+          touch "$RUNNER_TEMP/android-state-restored"
+          echo "Restored encrypted Android /data image. Installed apps, Bazaar data, Winzy login state, and app-private files should persist."
+          ls -lh "$AVD_DIR/userdata-qemu.img" "$AVD_DIR/sdcard.img" 2>/dev/null || true
+
+      - name: Verify Android Emulator hardware acceleration
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "${WINZY_STATE_RESTORED:-0}" != 1 ]]; then
-            echo "Fresh AVD selected; no previous userdata image will be restored."
-            exit 0
+          ACCEL_LOG="$RUNNER_TEMP/android-accel-check.txt"
+          if ! "$ANDROID_SDK_ROOT/emulator/emulator" -accel-check > "$ACCEL_LOG" 2>&1; then
+            cat "$ACCEL_LOG"
+            echo "::error::Android Emulator could not use KVM. The x86_64 guest will not start without hardware acceleration."
+            exit 1
           fi
-          AVD_DIR="$HOME/.android/avd/${AVD_NAME}.avd"
-          RESTORE_DIR="$RUNNER_TEMP/winzy-state-restored"
-          cp --sparse=always "$RESTORE_DIR/userdata-qemu.img" "$AVD_DIR/userdata-qemu.img"
-          if [[ -s "$RESTORE_DIR/sdcard.img" ]]; then
-            cp --sparse=always "$RESTORE_DIR/sdcard.img" "$AVD_DIR/sdcard.img"
-          fi
-          chmod 600 "$AVD_DIR/userdata-qemu.img"
-          echo "Restored the Android /data image (installed apps, app-private login state, Package Manager state and staged ARM64 libraries)."
+          cat "$ACCEL_LOG"
+          grep -Eiq 'KVM.*usable|usable.*KVM' "$ACCEL_LOG" || {
+            echo "::error::KVM is not reported as usable by Android Emulator; refusing to start an x86_64 AVD without acceleration."
+            exit 1
+          }
 
       - name: Start Android Emulator (GitHub Ubuntu x86_64 + KVM)
         shell: bash
@@ -286,111 +350,65 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$LOG_DIR"
-
-          start_emulator() {
-            local wipe_mode="${1:-no}"
-            if [[ "$wipe_mode" == "yes" ]]; then
-              nohup "$ANDROID_SDK_ROOT/emulator/emulator" \
-                -avd "$AVD_NAME" -port 5554 -no-window -no-boot-anim \
-                -no-snapshot -wipe-data -gpu swiftshader_indirect -memory 4096 -cores 4 \
-                -camera-back none -camera-front none -netdelay none -netspeed full \
-                >> "$LOG_DIR/emulator.log" 2>&1 &
-            else
-              nohup "$ANDROID_SDK_ROOT/emulator/emulator" \
-                -avd "$AVD_NAME" -port 5554 -no-window -no-boot-anim \
-                -no-snapshot -gpu swiftshader_indirect -memory 4096 -cores 4 \
-                -camera-back none -camera-front none -netdelay none -netspeed full \
-                > "$LOG_DIR/emulator.log" 2>&1 &
+          rm -f "$RUNNER_TEMP/emulator.pid" "$RUNNER_TEMP/android-boot-complete"
+          nohup "$ANDROID_SDK_ROOT/emulator/emulator" \
+            -avd "$AVD_NAME" -port 5554 -no-window -no-boot-anim \
+            -accel on -no-snapshot -gpu swiftshader_indirect -memory 4096 -cores 4 \
+            -camera-back none -camera-front none -netdelay none -netspeed full \
+            > "$LOG_DIR/emulator.log" 2>&1 &
+          EMULATOR_PID=$!
+          echo "$EMULATOR_PID" > "$RUNNER_TEMP/emulator.pid"
+          adb start-server
+          DEVICE_READY=0
+          ELAPSED=0
+          while (( ELAPSED < 600 )); do
+            if ! kill -0 "$EMULATOR_PID" 2>/dev/null; then
+              echo "::error::Android emulator exited before ADB registration."
+              echo "KVM status:"; cat "$RUNNER_TEMP/android-accel-check.txt" 2>/dev/null || true
+              echo "Recent emulator log:"; tail -n 240 "$LOG_DIR/emulator.log" || true
+              echo "ADB devices:"; adb devices -l || true
+              exit 1
             fi
-            local emulator_pid="$!"
-            echo "$emulator_pid" > "$RUNNER_TEMP/emulator.pid"
-            adb start-server
-
-            # Do not let one opaque `timeout 360s adb wait-for-device` hide the
-            # actual startup failure. Poll in short bounded intervals, check that
-            # the emulator process is still alive, and print useful diagnostics.
-            local device_ready=0
-            local elapsed=0
-            while (( elapsed < 600 )); do
-              if ! kill -0 "$emulator_pid" 2>/dev/null; then
-                echo "::error::Android emulator process exited before ADB became ready."
-                echo "Recent emulator log:"
-                tail -n 240 "$LOG_DIR/emulator.log" || true
-                echo "ADB device list:"
-                adb devices -l || true
-                return 1
-              fi
-              if timeout 8s adb -s "$EMULATOR_SERIAL" wait-for-device >/dev/null 2>&1; then
-                device_ready=1
-                break
-              fi
-              elapsed=$((elapsed + 10))
-              echo "Waiting for emulator ADB registration: ${elapsed}/600 seconds"
-              sleep 2
-            done
-
-            if [[ "$device_ready" != 1 ]]; then
-              echo "::error::Emulator did not register with ADB within 10 minutes."
-              echo "Emulator process:"
-              ps -p "$emulator_pid" -o pid,stat,etime,args || true
-              echo "ADB devices:"
-              adb devices -l || true
-              echo "Recent emulator log:"
-              tail -n 300 "$LOG_DIR/emulator.log" || true
-              return 1
+            if timeout 8s adb -s "$EMULATOR_SERIAL" wait-for-device >/dev/null 2>&1; then
+              DEVICE_READY=1
+              break
             fi
-
-            local boot_ok=0
-            for i in $(seq 1 120); do
-              if [[ "$(adb -s "$EMULATOR_SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == "1" ]]; then
-                boot_ok=1; break
-              fi
-              echo "Waiting for Android boot: $i/120"
-              sleep 3
-            done
-            if [[ "$boot_ok" != 1 ]]; then
-              echo "::error::Android emulator did not complete boot."
-              tail -n 160 "$LOG_DIR/emulator.log" || true
-              return 1
-            fi
-          }
-
-          start_emulator no
-
-          # Android system images can be revised upstream. Never boot an old /data
-          # image against a different system fingerprint; factory-reset that AVD instead.
-          if [[ "${WINZY_STATE_RESTORED:-0}" == 1 ]]; then
-            SAVED_FP="$(python3 - "$RUNNER_TEMP/winzy-state-restored/manifest.json" <<'PYFP'
-          import json, sys
-          print(json.load(open(sys.argv[1], encoding='utf-8')).get('build_fingerprint', ''))
-          PYFP
-          )"
-            CURRENT_FP="$(adb -s "$EMULATOR_SERIAL" shell getprop ro.build.fingerprint | tr -d '\r')"
-            if [[ -z "$SAVED_FP" || "$SAVED_FP" != "$CURRENT_FP" ]]; then
-              echo "::warning::Cached Android userdata fingerprint differs from the runner's system image. Discarding the old state and starting a clean AVD."
-              adb -s "$EMULATOR_SERIAL" emu kill || true
-              OLD_PID="$(cat "$RUNNER_TEMP/emulator.pid" 2>/dev/null || true)"
-              for _ in $(seq 1 60); do
-                if [[ -z "$OLD_PID" ]] || ! kill -0 "$OLD_PID" 2>/dev/null; then
-                  break
-                fi
-                sleep 1
-              done
-              start_emulator yes
-              echo "WINZY_STATE_RESTORED=0" >> "$GITHUB_ENV"
-              rm -rf "$RUNNER_TEMP/winzy-state-restored"
-            else
-              echo "Restored userdata matches the current Android system fingerprint."
-            fi
+            ELAPSED=$((ELAPSED + 10))
+            echo "Waiting for emulator ADB registration: ${ELAPSED}/600 seconds"
+            sleep 2
+          done
+          if [[ "$DEVICE_READY" != 1 ]]; then
+            echo "::error::Emulator did not register with ADB within 10 minutes."
+            ps -p "$EMULATOR_PID" -o pid,stat,etime,args || true
+            adb devices -l || true
+            tail -n 300 "$LOG_DIR/emulator.log" || true
+            exit 1
           fi
-
+          BOOT_OK=0
+          for i in $(seq 1 180); do
+            if [[ "$(adb -s "$EMULATOR_SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == "1" ]]; then
+              BOOT_OK=1; break
+            fi
+            echo "Waiting for Android boot: $i/180"
+            sleep 3
+          done
+          if [[ "$BOOT_OK" != 1 ]]; then
+            echo "::error::Android emulator did not complete boot."
+            tail -n 240 "$LOG_DIR/emulator.log" || true
+            exit 1
+          fi
+          touch "$RUNNER_TEMP/android-boot-complete"
           adb -s "$EMULATOR_SERIAL" shell settings put global window_animation_scale 0 || true
           adb -s "$EMULATOR_SERIAL" shell settings put global transition_animation_scale 0 || true
           adb -s "$EMULATOR_SERIAL" shell settings put global animator_duration_scale 0 || true
           adb -s "$EMULATOR_SERIAL" shell settings put system screen_off_timeout 2147483647 || true
           adb -s "$EMULATOR_SERIAL" shell svc power stayon true || true
           adb -s "$EMULATOR_SERIAL" shell input keyevent KEYCODE_WAKEUP || true
-          echo "Android boot completed; saved app data was restored only when the system fingerprint matched."
+          if [[ -f "$RUNNER_TEMP/android-state-restored" ]]; then
+            echo "Android boot completed from restored encrypted userdata."
+          else
+            echo "Android boot completed on a fresh userdata image. Install/log in once; the next successful run will restore it."
+          fi
 
       - name: Verify Google APIs image and enable root ADB for post-install native-library staging
         shell: bash
@@ -1423,102 +1441,94 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-      - name: Flush emulator and create encrypted persistent Winzy state
-        id: winzy_state_backup
-        if: always()
-        shell: bash
-        env:
-          ANDROID_STATE_ENCRYPTION_KEY: ${{ secrets.ANDROID_STATE_ENCRYPTION_KEY }}
-          LOG_DIR: ${{ runner.temp }}/android-logs
-        run: |
-          set -euo pipefail
-          echo "saved=false" >> "$GITHUB_OUTPUT"
-          STATE_DIR="$RUNNER_TEMP/winzy-avd-state-cache"
-          STATE_ARCHIVE="$STATE_DIR/state.age"
-          RAW_ARCHIVE="$RUNNER_TEMP/winzy-avd-state.tar.zst"
-          AVD_DIR="$HOME/.android/avd/${AVD_NAME}.avd"
-          mkdir -p "$STATE_DIR"
-          rm -f "$STATE_ARCHIVE" "$RAW_ARCHIVE"
-
-          if [[ -z "${APP_PACKAGE:-}" || -z "${BAZAAR_PACKAGE:-}" ]]; then
-            echo "::warning::Package configuration was not initialized; no emulator state can be saved."
-            exit 0
-          fi
-          if ! adb -s "$EMULATOR_SERIAL" get-state >/dev/null 2>&1; then
-            echo "::warning::Emulator is not available at shutdown; preserving the previous cache instead of saving an incomplete image."
-            exit 0
-          fi
-
-          INSTALLER_LINE="$(adb -s "$EMULATOR_SERIAL" shell pm list packages -i | tr -d '\r' | grep -F "package:$APP_PACKAGE " | head -n 1 || true)"
-          if [[ "$INSTALLER_LINE" != *"installer=$BAZAAR_PACKAGE"* ]]; then
-            echo "::warning::Winzy is not verified as Bazaar-installed; no new persistent state will be saved."
-            exit 0
-          fi
-          TARGET_PATHS="$(adb -s "$EMULATOR_SERIAL" shell pm path "$APP_PACKAGE" 2>/dev/null | tr -d '\r' || true)"
-          grep -q '^package:' <<< "$TARGET_PATHS" || { echo "::warning::Winzy APK paths are missing; preserving the previous cache."; exit 0; }
-          BUILD_FINGERPRINT="$(adb -s "$EMULATOR_SERIAL" shell getprop ro.build.fingerprint | tr -d '\r')"
-          [[ -n "$BUILD_FINGERPRINT" ]] || { echo "::warning::Could not read Android build fingerprint; preserving the previous cache."; exit 0; }
-
-          # Shut Android down through the emulator console so /data is fully flushed
-          # before the backing image is read. No app data is copied while mounted.
-          adb -s "$EMULATOR_SERIAL" emu kill
-          EMULATOR_PID="$(cat "$RUNNER_TEMP/emulator.pid" 2>/dev/null || true)"
-          if [[ "$EMULATOR_PID" =~ ^[0-9]+$ ]]; then
-            for _ in $(seq 1 60); do
-              kill -0 "$EMULATOR_PID" 2>/dev/null || break
-              sleep 1
-            done
-            if kill -0 "$EMULATOR_PID" 2>/dev/null; then
-              echo "::error::Emulator did not exit cleanly; refusing to cache a live userdata image."
-              exit 1
-            fi
-          fi
-
-          [[ -s "$AVD_DIR/userdata-qemu.img" ]] || { echo "::error::Android userdata-qemu.img was not found after shutdown."; exit 1; }
-          python3 - "$RUNNER_TEMP/winzy-avd-state-manifest.json" "$BUILD_FINGERPRINT" "$APP_PACKAGE" "$BAZAAR_PACKAGE" <<'PYMANIFEST'
-          import datetime, json, pathlib, sys
-          path, fingerprint, target, bazaar = sys.argv[1:]
-          manifest = {
-              'schema': 1,
-              'android_api': 35,
-              'system_image': 'system-images;android-35;google_apis;x86_64',
-              'build_fingerprint': fingerprint,
-              'target_package': target,
-              'bazaar_package': bazaar,
-              'installer': bazaar,
-              'saved_at_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
-          }
-          pathlib.Path(path).write_text(json.dumps(manifest, separators=(',', ':')) + '\n', encoding='utf-8')
-          PYMANIFEST
-
-          TAR_ARGS=(--sparse -I 'zstd -T0 -5' -cf "$RAW_ARCHIVE" -C "$AVD_DIR" userdata-qemu.img)
-          if [[ -s "$AVD_DIR/sdcard.img" ]]; then TAR_ARGS+=(sdcard.img); fi
-          TAR_ARGS+=(-C "$RUNNER_TEMP" winzy-avd-state-manifest.json)
-          tar "${TAR_ARGS[@]}"
-          node "$RUNNER_TEMP/winzy-state-crypto.cjs" encrypt "$RAW_ARCHIVE" "$STATE_ARCHIVE"
-          rm -f "$RAW_ARCHIVE" "$RUNNER_TEMP/winzy-avd-state-manifest.json"
-          chmod 600 "$STATE_ARCHIVE"
-          echo "saved=true" >> "$GITHUB_OUTPUT"
-          echo "Encrypted persistent Android state prepared. Installed Bazaar/Winzy packages, app data, login storage and staged native libraries are included."
-
-      - name: Save updated encrypted Android userdata cache
-        if: always() && steps.winzy_state_backup.outputs.saved == 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: ${{ runner.temp }}/winzy-avd-state-cache/state.age
-          key: winzy-api35-userdata-v1-${{ github.run_id }}-${{ github.run_attempt }}
-
-      - name: Stop emulator and background services
+      - name: Stop background services and gracefully shut down Android
         if: always()
         shell: bash
         run: |
           set +e
-          for FILE in "$RUNNER_TEMP/cloudflared.pid" "$RUNNER_TEMP/serve-emu.pid" "$RUNNER_TEMP/logcat.pid" "$RUNNER_TEMP/emulator.pid"; do
+          for FILE in "$RUNNER_TEMP/cloudflared.pid" "$RUNNER_TEMP/serve-emu.pid" "$RUNNER_TEMP/logcat.pid"; do
             [[ -f "$FILE" ]] || continue
             PID="$(cat "$FILE")"
             [[ "$PID" =~ ^[0-9]+$ ]] || continue
             kill -TERM -- "-$PID" 2>/dev/null || true
             kill -TERM "$PID" 2>/dev/null || true
           done
-          adb emu kill || true
-          echo "Cleanup completed."
+          EMULATOR_PID=""
+          [[ ! -f "$RUNNER_TEMP/emulator.pid" ]] || EMULATOR_PID="$(cat "$RUNNER_TEMP/emulator.pid")"
+          if [[ -n "$EMULATOR_PID" && "$EMULATOR_PID" =~ ^[0-9]+$ ]] && kill -0 "$EMULATOR_PID" 2>/dev/null; then
+            if adb -s "$EMULATOR_SERIAL" emu kill > "$RUNNER_TEMP/emulator-shutdown.txt" 2>&1; then
+              for i in $(seq 1 60); do
+                if ! kill -0 "$EMULATOR_PID" 2>/dev/null; then
+                  touch "$RUNNER_TEMP/emulator-stopped-cleanly"
+                  break
+                fi
+                sleep 1
+              done
+            fi
+            if [[ ! -f "$RUNNER_TEMP/emulator-stopped-cleanly" ]]; then
+              echo "::warning::Android did not confirm a graceful shutdown; the persistent userdata snapshot will not be saved to avoid cache corruption."
+              cat "$RUNNER_TEMP/emulator-shutdown.txt" 2>/dev/null || true
+              kill -TERM "$EMULATOR_PID" 2>/dev/null || true
+              sleep 5
+              kill -KILL "$EMULATOR_PID" 2>/dev/null || true
+            fi
+          fi
+          echo "Background cleanup completed."
+
+      - name: Create authenticated encrypted Android userdata snapshot
+        id: state-snapshot
+        if: always()
+        shell: bash
+        env:
+          ANDROID_STATE_ENCRYPTION_KEY: ${{ secrets.ANDROID_STATE_ENCRYPTION_KEY }}
+        run: |
+          set +e
+          echo "ready=false" >> "$GITHUB_OUTPUT"
+          if [[ ! -f "$RUNNER_TEMP/android-boot-complete" || ! -f "$RUNNER_TEMP/emulator-stopped-cleanly" ]]; then
+            echo "::warning::No cleanly shut down, fully booted emulator is available; skipping userdata snapshot."
+            exit 0
+          fi
+          AVD_DIR="$HOME/.android/avd/${AVD_NAME}.avd"
+          STAGE="$RUNNER_TEMP/android-state/save-stage"
+          BUNDLE="$RUNNER_TEMP/android-state/winzy-avd-state.tar.zst"
+          ENCRYPTED="$RUNNER_TEMP/android-state/winzy-avd-state.enc"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE" "$RUNNER_TEMP/android-state"
+          if [[ ! -s "$AVD_DIR/userdata-qemu.img" ]]; then
+            echo "::warning::AVD userdata-qemu.img is missing; nothing to preserve."
+            exit 0
+          fi
+          cp --sparse=always "$AVD_DIR/userdata-qemu.img" "$STAGE/userdata-qemu.img" || exit 0
+          [[ ! -s "$AVD_DIR/sdcard.img" ]] || cp --sparse=always "$AVD_DIR/sdcard.img" "$STAGE/sdcard.img" || exit 0
+          [[ ! -s "$AVD_DIR/config.ini" ]] || cp "$AVD_DIR/config.ini" "$STAGE/config.ini" || exit 0
+          {
+            echo "format=1"
+            echo "fingerprint=$STATE_FINGERPRINT"
+            echo "android_api=$ANDROID_API"
+            echo "system_image=$ANDROID_SYSTEM_IMAGE"
+            echo "system_image_revision=$SYSTEM_IMAGE_REVISION"
+            echo "saved_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > "$STAGE/state-metadata.txt"
+          if ! tar --sparse --zstd -cf "$BUNDLE" -C "$STAGE" .; then
+            echo "::warning::Could not compress the emulator userdata; cache will not be updated."
+            exit 0
+          fi
+          if ! python3 "$RUNNER_TEMP/android_state_crypto.py" encrypt "$BUNDLE" "$ENCRYPTED"; then
+            echo "::warning::Could not encrypt emulator userdata; cache will not be updated."
+            exit 0
+          fi
+          SIZE="$(stat -c '%s' "$ENCRYPTED" 2>/dev/null || echo 0)"
+          if (( SIZE <= 0 || SIZE > 9663676416 )); then
+            echo "::warning::Encrypted state size (${SIZE} bytes) is empty or above the 9 GiB safety limit; cache will not be updated."
+            exit 0
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+          echo "Encrypted Android userdata snapshot ready: $(numfmt --to=iec-i --suffix=B "$SIZE" 2>/dev/null || echo "$SIZE bytes")."
+          ls -lh "$ENCRYPTED"
+
+      - name: Save encrypted Android userdata cache
+        if: always() && steps.state-snapshot.outputs.ready == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/android-state/winzy-avd-state.enc
+          key: ${{ runner.os }}-winzy-avd-encrypted-api35-google-apis-x86_64-v1-${{ github.run_id }}-${{ github.run_attempt }}
