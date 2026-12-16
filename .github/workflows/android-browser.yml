@@ -302,9 +302,44 @@ jobs:
                 -camera-back none -camera-front none -netdelay none -netspeed full \
                 > "$LOG_DIR/emulator.log" 2>&1 &
             fi
-            echo "$!" > "$RUNNER_TEMP/emulator.pid"
+            local emulator_pid="$!"
+            echo "$emulator_pid" > "$RUNNER_TEMP/emulator.pid"
             adb start-server
-            timeout 360s adb -s "$EMULATOR_SERIAL" wait-for-device
+
+            # Do not let one opaque `timeout 360s adb wait-for-device` hide the
+            # actual startup failure. Poll in short bounded intervals, check that
+            # the emulator process is still alive, and print useful diagnostics.
+            local device_ready=0
+            local elapsed=0
+            while (( elapsed < 600 )); do
+              if ! kill -0 "$emulator_pid" 2>/dev/null; then
+                echo "::error::Android emulator process exited before ADB became ready."
+                echo "Recent emulator log:"
+                tail -n 240 "$LOG_DIR/emulator.log" || true
+                echo "ADB device list:"
+                adb devices -l || true
+                return 1
+              fi
+              if timeout 8s adb -s "$EMULATOR_SERIAL" wait-for-device >/dev/null 2>&1; then
+                device_ready=1
+                break
+              fi
+              elapsed=$((elapsed + 10))
+              echo "Waiting for emulator ADB registration: ${elapsed}/600 seconds"
+              sleep 2
+            done
+
+            if [[ "$device_ready" != 1 ]]; then
+              echo "::error::Emulator did not register with ADB within 10 minutes."
+              echo "Emulator process:"
+              ps -p "$emulator_pid" -o pid,stat,etime,args || true
+              echo "ADB devices:"
+              adb devices -l || true
+              echo "Recent emulator log:"
+              tail -n 300 "$LOG_DIR/emulator.log" || true
+              return 1
+            fi
+
             local boot_ok=0
             for i in $(seq 1 120); do
               if [[ "$(adb -s "$EMULATOR_SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == "1" ]]; then
