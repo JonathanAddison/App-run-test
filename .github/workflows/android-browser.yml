@@ -260,34 +260,53 @@ jobs:
           "$ANDROID_SDK_ROOT/emulator/emulator" -version
           adb version
 
-          SYSTEM_IMAGE_DIR="$ANDROID_SDK_ROOT/$ANDROID_SYSTEM_IMAGE"
-          SYSTEM_IMAGE_PROPERTIES="$SYSTEM_IMAGE_DIR/source.properties"
-          if [[ ! -f "$SYSTEM_IMAGE_PROPERTIES" ]]; then
-            echo "::warning::System image package was reported installed but source.properties is missing; checking SDK package state and repairing once."
-            "$SDKMANAGER" --sdk_root="$ANDROID_SDK_ROOT" --list_installed || true
-            echo "Expected image directory: $SYSTEM_IMAGE_DIR"
-            echo "Matching installed source.properties files:"
-            find "$ANDROID_SDK_ROOT/system-images" -maxdepth 6 -type f -name source.properties -print 2>/dev/null | sort || true
-            "$SDKMANAGER" --sdk_root="$ANDROID_SDK_ROOT" --uninstall "$ANDROID_SYSTEM_IMAGE" || true
-            "$SDKMANAGER" --sdk_root="$ANDROID_SDK_ROOT" --install "$ANDROID_SYSTEM_IMAGE"
-          fi
+          # Do not trust a reconstructed path or sdkmanager's package listing as
+          # the sole source of truth. Resolve the installed image's actual files.
+          SYSTEM_IMAGE_BASE="$ANDROID_SDK_ROOT/system-images/android-35/google_apis/x86_64"
+          echo "Expected system image directory: $SYSTEM_IMAGE_BASE"
+          echo "Directory metadata:"
+          ls -lad "$SYSTEM_IMAGE_BASE" 2>/dev/null || true
+          echo "Image package files (bounded listing):"
+          find "$ANDROID_SDK_ROOT/system-images" -maxdepth 6 -type f \
+            \( -name source.properties -o -name package.xml \) -print 2>/dev/null | sort || true
 
-          [[ -f "$SYSTEM_IMAGE_PROPERTIES" ]] || {
-            echo "::error::Android API 35 Google APIs x86_64 image is still missing after explicit SDK-root reinstall."
-            echo "SDK root contents:"
-            ls -la "$ANDROID_SDK_ROOT" || true
-            echo "System image directories:"
-            find "$ANDROID_SDK_ROOT/system-images" -maxdepth 6 -type f \( -name source.properties -o -name package.xml \) -print 2>/dev/null | sort || true
+          # The previous check could report a false negative even when the SDK
+          # manager had installed the package. Resolve the exact canonical file
+          # from disk, then use its parent directory for all later operations.
+          SYSTEM_IMAGE_PROPERTIES=""
+          # SDK Manager may finish the unzip before its package metadata becomes
+          # visible to the next process. Wait briefly for the actual file rather
+          # than uninstalling/reinstalling a package that is already present.
+          for attempt in $(seq 1 15); do
+            SYSTEM_IMAGE_PROPERTIES="$(find "$ANDROID_SDK_ROOT/system-images" -maxdepth 6 \
+              -type f -path '*/android-35/google_apis/x86_64/source.properties' \
+              -print -quit 2>/dev/null || true)"
+            if [[ -n "$SYSTEM_IMAGE_PROPERTIES" && -s "$SYSTEM_IMAGE_PROPERTIES" ]]; then
+              break
+            fi
+            sleep 2
+          done
+          if [[ -z "$SYSTEM_IMAGE_PROPERTIES" || ! -s "$SYSTEM_IMAGE_PROPERTIES" ]]; then
+            echo "::error::The API 35 Google APIs x86_64 source.properties file cannot be resolved or is empty."
+            echo "SDK root: $ANDROID_SDK_ROOT"
+            echo "Expected path: $SYSTEM_IMAGE_BASE/source.properties"
+            stat "$SYSTEM_IMAGE_BASE" "$SYSTEM_IMAGE_BASE/source.properties" 2>&1 || true
             "$SDKMANAGER" --sdk_root="$ANDROID_SDK_ROOT" --list_installed || true
             exit 1
-          }
+          fi
 
-          SYSTEM_IMAGE_REVISION="$(grep -E '^Pkg.Revision=' "$SYSTEM_IMAGE_PROPERTIES" | head -n 1 | cut -d= -f2- || true)"
+          SYSTEM_IMAGE_PROPERTIES="$(realpath -e "$SYSTEM_IMAGE_PROPERTIES")"
+          SYSTEM_IMAGE_DIR="$(dirname "$SYSTEM_IMAGE_PROPERTIES")"
+          echo "Resolved system image metadata: $SYSTEM_IMAGE_PROPERTIES"
+          stat -c 'File=%n | type=%F | mode=%a | size=%s bytes' "$SYSTEM_IMAGE_PROPERTIES"
+          grep -E '^(Pkg\.Desc|Pkg\.Revision|AndroidVersion\.ApiLevel)=' "$SYSTEM_IMAGE_PROPERTIES" || true
+
+          SYSTEM_IMAGE_REVISION="$(sed -n 's/^Pkg\.Revision=//p' "$SYSTEM_IMAGE_PROPERTIES" | head -n 1 | tr -d '\r')"
           if [[ -z "$SYSTEM_IMAGE_REVISION" ]]; then
             SYSTEM_IMAGE_REVISION="$(grep -oE '<major>[0-9]+</major>|<minor>[0-9]+</minor>|<micro>[0-9]+</micro>' "$SYSTEM_IMAGE_DIR/package.xml" 2>/dev/null | tr '\n' '.' | sed 's/\.$//' || true)"
           fi
           [[ -n "$SYSTEM_IMAGE_REVISION" ]] || {
-            echo "::error::Could not identify installed Android system-image revision."
+            echo "::error::The system image exists, but its revision metadata could not be read."
             cat "$SYSTEM_IMAGE_PROPERTIES" 2>/dev/null || true
             exit 1
           }
