@@ -979,13 +979,31 @@ jobs:
                 # split APKs into that Android-assigned directory makes the first source
                 # complete, equivalent to extractNativeLibs packaging. No APK is changed.
                 NATIVE_LIBRARY_DIR="$(grep -oE 'nativeLibraryDir=[^ ,]+' "$LOG_DIR/target-package.txt" | head -n 1 | cut -d= -f2- || true)"
-                if [[ -z "$NATIVE_LIBRARY_DIR" ]]; then
-                  NATIVE_LIBRARY_DIR="$(grep -oE 'legacyNativeLibraryDir=[^ ,]+' "$LOG_DIR/target-package.txt" | head -n 1 | cut -d= -f2- || true)"
-                fi
+                LEGACY_NATIVE_LIBRARY_DIR="$(grep -oE 'legacyNativeLibraryDir=[^ ,]+' "$LOG_DIR/target-package.txt" | head -n 1 | cut -d= -f2- || true)"
                 PRIMARY_CPU_ABI="$(grep -oE 'primaryCpuAbi=[^ ,]+' "$LOG_DIR/target-package.txt" | head -n 1 | cut -d= -f2- || true)"
-                if [[ -z "$NATIVE_LIBRARY_DIR" || "$NATIVE_LIBRARY_DIR" != /data/app/*/lib/* ]]; then
-                  echo "::error::Could not safely resolve Android's app-native library directory from dumpsys package."
+
+                # Android 15's dumpsys may expose only legacyNativeLibraryDir, which
+                # points to the ABI parent (.../lib), not the ABI-specific directory.
+                # Resolve the actual app-private directory using the installed base.apk
+                # location and verify it against the package's reported paths.
+                if [[ -z "$NATIVE_LIBRARY_DIR" && -n "$LEGACY_NATIVE_LIBRARY_DIR" ]]; then
+                  if [[ "$LEGACY_NATIVE_LIBRARY_DIR" == /data/app/*/lib ]]; then
+                    NATIVE_LIBRARY_DIR="$LEGACY_NATIVE_LIBRARY_DIR/arm64"
+                  elif [[ "$LEGACY_NATIVE_LIBRARY_DIR" == /data/app/*/lib/arm64 ]]; then
+                    NATIVE_LIBRARY_DIR="$LEGACY_NATIVE_LIBRARY_DIR"
+                  fi
+                fi
+                if [[ -z "$NATIVE_LIBRARY_DIR" ]]; then
+                  BASE_APK_PATH="$(sed -n 's/^package:\(.*\)\/base.apk$/\1/p' "$LOG_DIR/target-installed-apk-paths.txt" | head -n 1)"
+                  if [[ "$BASE_APK_PATH" == /data/app/* ]]; then
+                    NATIVE_LIBRARY_DIR="$(dirname "$BASE_APK_PATH")/lib/arm64"
+                  fi
+                fi
+                if [[ -z "$NATIVE_LIBRARY_DIR" || "$NATIVE_LIBRARY_DIR" != /data/app/*/lib/arm64 ]]; then
+                  echo "::error::Could not safely resolve Android's ARM64 app-native library directory."
                   grep -iE 'nativeLibraryDir|legacyNativeLibraryDir|primaryCpuAbi' "$LOG_DIR/target-package.txt" | head -n 30 || true
+                  echo "Installed APK paths:"
+                  cat "$LOG_DIR/target-installed-apk-paths.txt" || true
                   exit 1
                 fi
                 if [[ "$PRIMARY_CPU_ABI" != "arm64-v8a" ]]; then
