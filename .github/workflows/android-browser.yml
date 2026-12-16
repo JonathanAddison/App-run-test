@@ -236,20 +236,61 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sdkmanager --install \
+          mkdir -p "$ANDROID_SDK_ROOT"
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          [[ -n "$SDKMANAGER" && -x "$SDKMANAGER" ]] || {
+            echo "::error::sdkmanager executable was not found after setup-android."
+            echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+            find /usr/local/lib/android -maxdepth 6 -type f -name sdkmanager -print 2>/dev/null || true
+            exit 1
+          }
+          echo "Using sdkmanager: $(readlink -f "$SDKMANAGER")"
+          echo "Installing packages explicitly into ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+          "$SDKMANAGER" --sdk_root="$ANDROID_SDK_ROOT" --install \
             "platform-tools" \
             "emulator" \
             "platforms;android-35" \
             "build-tools;35.0.0" \
             "$ANDROID_SYSTEM_IMAGE"
+
           echo "$ANDROID_SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
           echo "$ANDROID_SDK_ROOT/emulator" >> "$GITHUB_PATH"
+          export PATH="$ANDROID_SDK_ROOT/platform-tools:$ANDROID_SDK_ROOT/emulator:$PATH"
+
           "$ANDROID_SDK_ROOT/emulator/emulator" -version
           adb version
-          SYSTEM_IMAGE_PROPERTIES="$ANDROID_SDK_ROOT/$ANDROID_SYSTEM_IMAGE/source.properties"
-          [[ -f "$SYSTEM_IMAGE_PROPERTIES" ]] || { echo "::error::Android system-image source.properties is missing."; exit 1; }
+
+          SYSTEM_IMAGE_DIR="$ANDROID_SDK_ROOT/$ANDROID_SYSTEM_IMAGE"
+          SYSTEM_IMAGE_PROPERTIES="$SYSTEM_IMAGE_DIR/source.properties"
+          if [[ ! -f "$SYSTEM_IMAGE_PROPERTIES" ]]; then
+            echo "::warning::System image package was reported installed but source.properties is missing; checking SDK package state and repairing once."
+            "$SDKMANAGER" --sdk_root="$ANDROID_SDK_ROOT" --list_installed || true
+            echo "Expected image directory: $SYSTEM_IMAGE_DIR"
+            echo "Matching installed source.properties files:"
+            find "$ANDROID_SDK_ROOT/system-images" -maxdepth 6 -type f -name source.properties -print 2>/dev/null | sort || true
+            "$SDKMANAGER" --sdk_root="$ANDROID_SDK_ROOT" --uninstall "$ANDROID_SYSTEM_IMAGE" || true
+            "$SDKMANAGER" --sdk_root="$ANDROID_SDK_ROOT" --install "$ANDROID_SYSTEM_IMAGE"
+          fi
+
+          [[ -f "$SYSTEM_IMAGE_PROPERTIES" ]] || {
+            echo "::error::Android API 35 Google APIs x86_64 image is still missing after explicit SDK-root reinstall."
+            echo "SDK root contents:"
+            ls -la "$ANDROID_SDK_ROOT" || true
+            echo "System image directories:"
+            find "$ANDROID_SDK_ROOT/system-images" -maxdepth 6 -type f \( -name source.properties -o -name package.xml \) -print 2>/dev/null | sort || true
+            "$SDKMANAGER" --sdk_root="$ANDROID_SDK_ROOT" --list_installed || true
+            exit 1
+          }
+
           SYSTEM_IMAGE_REVISION="$(grep -E '^Pkg.Revision=' "$SYSTEM_IMAGE_PROPERTIES" | head -n 1 | cut -d= -f2- || true)"
-          [[ -n "$SYSTEM_IMAGE_REVISION" ]] || { echo "::error::Could not identify installed Android system-image revision."; exit 1; }
+          if [[ -z "$SYSTEM_IMAGE_REVISION" ]]; then
+            SYSTEM_IMAGE_REVISION="$(grep -oE '<major>[0-9]+</major>|<minor>[0-9]+</minor>|<micro>[0-9]+</micro>' "$SYSTEM_IMAGE_DIR/package.xml" 2>/dev/null | tr '\n' '.' | sed 's/\.$//' || true)"
+          fi
+          [[ -n "$SYSTEM_IMAGE_REVISION" ]] || {
+            echo "::error::Could not identify installed Android system-image revision."
+            cat "$SYSTEM_IMAGE_PROPERTIES" 2>/dev/null || true
+            exit 1
+          }
           STATE_FINGERPRINT="$(printf '%s\n' "$ANDROID_SYSTEM_IMAGE" "$SYSTEM_IMAGE_REVISION" "$AVD_NAME" | sha256sum | cut -d' ' -f1)"
           {
             echo "SYSTEM_IMAGE_REVISION=$SYSTEM_IMAGE_REVISION"
