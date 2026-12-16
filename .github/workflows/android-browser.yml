@@ -209,27 +209,94 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$LOG_DIR"
+
+          echo "Checking Android emulator acceleration support..."
+          "$ANDROID_SDK_ROOT/emulator/emulator" -accel-check 2>&1 | tee "$LOG_DIR/emulator-accel-check.txt" || true
+
+          echo "Starting Android emulator (AVD=$AVD_NAME, serial=$EMULATOR_SERIAL)..."
           nohup "$ANDROID_SDK_ROOT/emulator/emulator" \
             -avd "$AVD_NAME" -port 5554 -no-window -no-boot-anim \
             -no-snapshot -gpu swiftshader_indirect -memory 4096 -cores 4 \
             -camera-back none -camera-front none -netdelay none -netspeed full \
+            -verbose -show-kernel \
             > "$LOG_DIR/emulator.log" 2>&1 &
-          echo "$!" > "$RUNNER_TEMP/emulator.pid"
+          EMULATOR_PID=$!
+          echo "$EMULATOR_PID" > "$RUNNER_TEMP/emulator.pid"
+
+          echo "Starting ADB server..."
           adb start-server
-          timeout 360s adb -s "$EMULATOR_SERIAL" wait-for-device
+
+          # Do not leave a silent six-minute adb wait. Poll for the exact transport,
+          # verify the emulator process remains alive, and expose its log while waiting.
+          DEVICE_READY=0
+          STARTED_AT=$SECONDS
+          LAST_LOG_AT=0
+          while (( SECONDS - STARTED_AT < 360 )); do
+            WAITED=$((SECONDS - STARTED_AT))
+            if ! kill -0 "$EMULATOR_PID" 2>/dev/null; then
+              echo "::error::Android emulator process exited before registering with ADB (pid=$EMULATOR_PID)."
+              echo "--- emulator acceleration check ---"
+              cat "$LOG_DIR/emulator-accel-check.txt" || true
+              echo "--- emulator log (last 240 lines) ---"
+              tail -n 240 "$LOG_DIR/emulator.log" || true
+              echo "--- ADB devices ---"
+              timeout 10s adb devices -l || true
+              exit 1
+            fi
+
+            DEVICE_LIST="$(timeout 5s adb devices -l 2>&1 || true)"
+            if printf '%s\n' "$DEVICE_LIST" | awk -v serial="$EMULATOR_SERIAL" '$1 == serial && $2 == "device" { found=1 } END { exit !found }'; then
+              DEVICE_READY=1
+              break
+            fi
+
+            echo "Waiting for emulator ADB transport: ${WAITED}/360 seconds"
+            if (( WAITED - LAST_LOG_AT >= 30 )); then
+              LAST_LOG_AT=$WAITED
+              echo "--- current ADB devices ---"
+              printf '%s\n' "$DEVICE_LIST"
+              echo "--- emulator log (last 60 lines) ---"
+              tail -n 60 "$LOG_DIR/emulator.log" || true
+            fi
+            sleep 5
+          done
+
+          if [[ "$DEVICE_READY" != 1 ]]; then
+            echo "::error::Emulator process is still running, but $EMULATOR_SERIAL did not become an ADB device within 360 seconds."
+            echo "--- ADB devices ---"
+            timeout 10s adb devices -l || true
+            echo "--- emulator process ---"
+            ps -p "$EMULATOR_PID" -o pid,stat,etime,cmd || true
+            echo "--- emulator acceleration check ---"
+            cat "$LOG_DIR/emulator-accel-check.txt" || true
+            echo "--- emulator log (last 300 lines) ---"
+            tail -n 300 "$LOG_DIR/emulator.log" || true
+            exit 1
+          fi
+
+          echo "ADB transport is online. Waiting for Android framework boot completion..."
           BOOT_OK=0
           for i in $(seq 1 120); do
-            if [[ "$(adb -s "$EMULATOR_SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == "1" ]]; then
-              BOOT_OK=1; break
+            BOOT_STATE="$(timeout 15s adb -s "$EMULATOR_SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+            if [[ "$BOOT_STATE" == "1" ]]; then
+              BOOT_OK=1
+              break
             fi
-            echo "Waiting for Android boot: $i/120"
+            echo "Waiting for Android boot completion: $i/120 (sys.boot_completed=${BOOT_STATE:-not-ready})"
+            if (( i % 10 == 0 )); then
+              tail -n 50 "$LOG_DIR/emulator.log" || true
+            fi
             sleep 3
           done
           if [[ "$BOOT_OK" != 1 ]]; then
-            echo "::error::Android emulator did not complete boot."
-            tail -n 160 "$LOG_DIR/emulator.log" || true
+            echo "::error::Android emulator registered with ADB but Android did not complete boot."
+            echo "--- ADB devices ---"
+            timeout 10s adb devices -l || true
+            echo "--- emulator log (last 300 lines) ---"
+            tail -n 300 "$LOG_DIR/emulator.log" || true
             exit 1
           fi
+
           adb -s "$EMULATOR_SERIAL" shell settings put global window_animation_scale 0 || true
           adb -s "$EMULATOR_SERIAL" shell settings put global transition_animation_scale 0 || true
           adb -s "$EMULATOR_SERIAL" shell settings put global animator_duration_scale 0 || true
