@@ -54,9 +54,16 @@ jobs:
           sudo apt-get install -y --no-install-recommends ffmpeg jq
           ffmpeg -version | head -n 2
           ffprobe -version | head -n 1
-          ffmpeg -hide_banner -encoders 2>/dev/null | grep -q 'mpeg2video'
-          ffmpeg -hide_banner -muxers 2>/dev/null | grep -qE '[[:space:]]vob[[:space:]]'
-          ffmpeg -hide_banner -filters 2>/dev/null | grep -q 'zscale' || true
+
+          # Avoid grep -q in a pipe under pipefail: early pipe closure can
+          # make FFmpeg exit with SIGPIPE (141) and fail the whole step.
+          ffmpeg -hide_banner -encoders > "$DIAG_DIR/ffmpeg-encoders.txt" 2>&1
+          ffmpeg -hide_banner -muxers  > "$DIAG_DIR/ffmpeg-muxers.txt" 2>&1
+          ffmpeg -hide_banner -filters > "$DIAG_DIR/ffmpeg-filters.txt" 2>&1
+
+          grep -q 'mpeg2video' "$DIAG_DIR/ffmpeg-encoders.txt"
+          grep -qE '[[:space:]]vob[[:space:]]' "$DIAG_DIR/ffmpeg-muxers.txt"
+          grep -q 'zscale' "$DIAG_DIR/ffmpeg-filters.txt" || true
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -293,17 +300,17 @@ jobs:
               vf = (
                   "zscale=transfer=linear:npl=100,format=gbrpf32le,"
                   "tonemap=tonemap=hable:desat=0,"
-                  "zscale=primaries=bt709:transfer=bt709:matrix=bt470bg:range=limited,"
+                  "zscale=primaries=bt470bg:transfer=bt709:matrix=bt470bg:range=limited,"
                   f"scale={active_w}:{active_h}:flags=lanczos,"
                   "pad=720:576:(ow-iw)/2:(oh-ih)/2:black,"
                   f"setsar={sar_text},format=yuv420p"
               )
-              out_primaries = "bt709"
+              out_primaries = "bt470bg"
               out_transfer = "bt709"
           else:
               vf = scale_pad
               # Use safe, fixed output tags; source metadata is untrusted.
-              out_primaries = "bt709"
+              out_primaries = "bt470bg"
               out_transfer = "bt709"
 
           values = {
@@ -369,6 +376,8 @@ jobs:
           test -s "$OUTPUT_FILE"
 
       - name: Verify container, codecs and PAL parameters
+        env:
+          EXPECTED_DAR: ${{ steps.profile.outputs.output_dar }}
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -379,10 +388,11 @@ jobs:
 
           python - "$DIAG_DIR/output-probe.json" "$OUTPUT_DIR" <<'PY'
           import json
+          import os
           import sys
-          from pathlib import Path
 
           probe_path, output_dir = sys.argv[1:]
+          expected_dar = os.environ["EXPECTED_DAR"]
           with open(probe_path, encoding="utf-8") as f:
               data = json.load(f)
 
@@ -409,6 +419,11 @@ jobs:
                   actual = video.get(key)
                   if actual != value:
                       errors.append(f"Video {key}: expected {value}, got {actual}")
+              actual_dar = video.get("display_aspect_ratio")
+              if actual_dar != expected_dar:
+                  errors.append(
+                      f"Video display_aspect_ratio: expected {expected_dar}, got {actual_dar}"
+                  )
           if audio is None:
               errors.append("No audio stream in output")
           else:
