@@ -1,0 +1,508 @@
+name: Hivion 9696X - YouTube to MPG
+
+on:
+  workflow_dispatch:
+    inputs:
+      youtube_url:
+        description: YouTube video URL (one video, not a playlist)
+        required: true
+        type: string
+      max_height:
+        description: Maximum source download resolution
+        required: true
+        type: choice
+        options:
+          - "480"
+          - "720"
+          - "1080"
+          - "1440"
+        default: "1080"
+
+permissions:
+  contents: read
+
+jobs:
+  convert:
+    name: Download, transcode and verify MPG
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    env:
+      VIDEO_URL: ${{ inputs.youtube_url }}
+      MAX_HEIGHT: ${{ inputs.max_height }}
+      PYTHONUNBUFFERED: "1"
+      WORK_DIR: ${{ runner.temp }}/hivion-work
+      OUTPUT_DIR: ${{ runner.temp }}/hivion-output
+      DIAG_DIR: ${{ runner.temp }}/hivion-diagnostics
+
+    steps:
+      - name: Initialize workspace
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$WORK_DIR/adaptive" "$WORK_DIR/progressive" \
+                   "$OUTPUT_DIR" "$DIAG_DIR"
+          rm -f "$WORK_DIR"/source-path.txt
+          echo "Workflow started: $(date -u --iso-8601=seconds)" \
+            | tee "$DIAG_DIR/run-start.txt"
+
+      - name: Install FFmpeg and system tools
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg jq
+          ffmpeg -version | head -n 2
+          ffprobe -version | head -n 1
+          ffmpeg -hide_banner -encoders 2>/dev/null | grep -q 'mpeg2video'
+          ffmpeg -hide_banner -muxers 2>/dev/null | grep -qE '[[:space:]]vob[[:space:]]'
+          ffmpeg -hide_banner -filters 2>/dev/null | grep -q 'zscale' || true
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Set up Deno for YouTube JavaScript challenges
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: "v2.x"
+
+      - name: Install current yt-dlp with its default dependencies
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install --upgrade "yt-dlp[default]"
+          yt-dlp --version | tee "$DIAG_DIR/yt-dlp-version.txt"
+          deno --version | tee "$DIAG_DIR/deno-version.txt"
+          ffmpeg -version | head -n 1 | tee "$DIAG_DIR/ffmpeg-version.txt"
+
+      - name: Validate YouTube URL and inputs
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python - <<'PY'
+          import os
+          from urllib.parse import urlsplit
+
+          url = os.environ["VIDEO_URL"].strip()
+          height = os.environ["MAX_HEIGHT"]
+          if height not in {"480", "720", "1080", "1440"}:
+              raise SystemExit("Invalid max_height selection")
+
+          p = urlsplit(url)
+          host = (p.hostname or "").lower().rstrip(".")
+          allowed = (
+              host == "youtube.com"
+              or host.endswith(".youtube.com")
+              or host == "youtu.be"
+          )
+          if p.scheme != "https" or not allowed or not p.path.strip("/"):
+              raise SystemExit("Enter a valid HTTPS YouTube video URL")
+          if p.username or p.password:
+              raise SystemExit("Credentials in URLs are not accepted")
+
+          print(f"URL accepted; source quality cap: {height}p")
+          PY
+
+      - name: Download best adaptive YouTube streams (with retries)
+        id: download
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          COMMON_ARGS=(
+            --ignore-config
+            --no-playlist
+            --no-mtime
+            --no-overwrites
+            --retries 12
+            --fragment-retries 12
+            --extractor-retries 8
+            --file-access-retries 5
+            --abort-on-unavailable-fragments
+            --retry-sleep "http:exp=1:16"
+            --retry-sleep "fragment:exp=1:16"
+            --retry-sleep "extractor:linear=2:10"
+            --retry-sleep "file_access:linear=1:5"
+            --socket-timeout 30
+            --concurrent-fragments 4
+            --buffer-size 16K
+            --resize-buffer
+            --newline
+            --progress-delta 2
+            --write-info-json
+            --merge-output-format mkv
+          )
+
+          ADAPTIVE_FORMAT="bv*[height<=${MAX_HEIGHT}]+ba/b[height<=${MAX_HEIGHT}]"
+          ADAPTIVE_PATH="$WORK_DIR/adaptive/source-path.txt"
+
+          echo "Trying best video+audio streams up to ${MAX_HEIGHT}p..."
+          if yt-dlp "${COMMON_ARGS[@]}" \
+              --format "$ADAPTIVE_FORMAT" \
+              --format-sort "+hdr,res,fps" \
+              --output "$WORK_DIR/adaptive/%(id)s.%(ext)s" \
+              --print-to-file "after_move:filepath" "$ADAPTIVE_PATH" \
+              "$VIDEO_URL" 2>&1 | tee "$DIAG_DIR/download-adaptive.log"; then
+            echo "Download mode: adaptive" | tee "$DIAG_DIR/download-mode.txt"
+            echo "PATH_FILE=$ADAPTIVE_PATH" >> "$GITHUB_ENV"
+          else
+            echo "Adaptive download failed; trying a single-file progressive format." \
+              | tee "$DIAG_DIR/download-fallback-notice.txt"
+
+            PROGRESSIVE_PATH="$WORK_DIR/progressive/source-path.txt"
+            PROGRESSIVE_FORMAT="b[height<=${MAX_HEIGHT}]"
+
+            yt-dlp "${COMMON_ARGS[@]}" \
+              --format "$PROGRESSIVE_FORMAT" \
+              --output "$WORK_DIR/progressive/%(id)s.%(ext)s" \
+              --print-to-file "after_move:filepath" "$PROGRESSIVE_PATH" \
+              "$VIDEO_URL" 2>&1 | tee "$DIAG_DIR/download-progressive.log"
+
+            echo "Download mode: progressive fallback" \
+              | tee "$DIAG_DIR/download-mode.txt"
+            echo "PATH_FILE=$PROGRESSIVE_PATH" >> "$GITHUB_ENV"
+          fi
+
+      - name: Locate and inspect downloaded source
+        id: source
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -s "$PATH_FILE"
+          SOURCE_FILE="$(tail -n 1 "$PATH_FILE" | tr -d '\r')"
+          test -n "$SOURCE_FILE"
+          test -s "$SOURCE_FILE"
+
+          case "$SOURCE_FILE" in
+            "$WORK_DIR"/*) ;;
+            *) echo "Downloaded file is outside the workspace"; exit 1 ;;
+          esac
+
+          echo "SOURCE_FILE=$SOURCE_FILE" >> "$GITHUB_ENV"
+          ffprobe -v error -show_format -show_streams \
+            -of json "$SOURCE_FILE" > "$DIAG_DIR/source-probe.json"
+
+          jq '{format: .format.format_name,
+               duration: .format.duration,
+               size: .format.size,
+               streams: [.streams[] | {
+                 codec_type, codec_name, width, height,
+                 sample_aspect_ratio, display_aspect_ratio,
+                 avg_frame_rate, color_primaries, color_transfer,
+                 color_space, sample_rate, channels
+               }]}' "$DIAG_DIR/source-probe.json" \
+            > "$DIAG_DIR/source-summary.json"
+
+          cat "$DIAG_DIR/source-summary.json"
+
+      - name: Calculate PAL geometry and color conversion
+        id: profile
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python - "$DIAG_DIR/source-probe.json" "$GITHUB_OUTPUT" <<'PY'
+          import json
+          import sys
+          from fractions import Fraction
+
+          source_json, output_file = sys.argv[1:]
+          with open(source_json, encoding="utf-8") as f:
+              data = json.load(f)
+
+          streams = data.get("streams", [])
+          video = next((s for s in streams if s.get("codec_type") == "video"), None)
+          audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+          if video is None:
+              raise SystemExit("Downloaded file has no video stream")
+          if audio is None:
+              raise SystemExit("Downloaded file has no audio stream; expected a normal video with sound")
+
+          def ratio(value):
+              if not value or value in {"N/A", "0:1", "0/1"}:
+                  return None
+              try:
+                  return Fraction(value.replace(":", "/"))
+              except (ValueError, ZeroDivisionError):
+                  return None
+
+          width = int(video.get("width") or 0)
+          height = int(video.get("height") or 0)
+          if width < 2 or height < 2:
+              raise SystemExit("Invalid source video dimensions")
+
+          dar = ratio(video.get("display_aspect_ratio"))
+          if dar is None:
+              sar = ratio(video.get("sample_aspect_ratio")) or Fraction(1, 1)
+              dar = Fraction(width, height) * sar
+
+          rotation = 0.0
+          for side in video.get("side_data_list", []):
+              try:
+                  rotation = float(side.get("rotation", 0))
+              except (TypeError, ValueError):
+                  pass
+          if round(rotation) % 180 in (90, -90):
+              dar = 1 / dar
+
+          if dar <= 0 or dar > 10:
+              raise SystemExit(f"Unreasonable source display aspect ratio: {dar}")
+
+          # Use a standard PAL display shape. Wide sources get 16:9;
+          # 4:3, square and portrait sources get 4:3 with black bars as needed.
+          target_dar = Fraction(16, 9) if dar >= Fraction(3, 2) else Fraction(4, 3)
+          frame_ratio = Fraction(720, 576)
+          output_sar = target_dar / frame_ratio
+          active_ratio = dar / output_sar
+
+          def even_floor(value):
+              n = int(value)
+              n -= n % 2
+              return max(2, n)
+
+          if active_ratio >= frame_ratio:
+              active_w = 720
+              active_h = even_floor(Fraction(720, 1) / active_ratio)
+          else:
+              active_h = 576
+              active_w = even_floor(Fraction(576, 1) * active_ratio)
+
+          sar_text = f"{output_sar.numerator}/{output_sar.denominator}"
+          scale_pad = (
+              f"scale={active_w}:{active_h}:flags=lanczos:"
+              f"in_color_matrix=auto:out_color_matrix=bt601:"
+              f"in_range=auto:out_range=tv,"
+              "pad=720:576:(ow-iw)/2:(oh-ih)/2:black,"
+              f"setsar={sar_text},format=yuv420p"
+          )
+
+          transfer = (video.get("color_transfer") or "").lower()
+          hdr = transfer in {"smpte2084", "arib-std-b67"}
+          if hdr:
+              # Fail early rather than silently producing washed-out HDR output.
+              import subprocess
+              filters = subprocess.run(
+                  ["ffmpeg", "-hide_banner", "-filters"],
+                  check=True, capture_output=True, text=True
+              ).stdout
+              if "zscale" not in filters:
+                  raise SystemExit("HDR source detected but FFmpeg lacks the zscale filter")
+              # Convert PQ/HLG HDR to BT.709 SDR before MPEG-2 encoding.
+              vf = (
+                  "zscale=transfer=linear:npl=100,format=gbrpf32le,"
+                  "tonemap=tonemap=hable:desat=0,"
+                  "zscale=primaries=bt709:transfer=bt709:matrix=bt470bg:range=limited,"
+                  f"scale={active_w}:{active_h}:flags=lanczos,"
+                  "pad=720:576:(ow-iw)/2:(oh-ih)/2:black,"
+                  f"setsar={sar_text},format=yuv420p"
+              )
+              out_primaries = "bt709"
+              out_transfer = "bt709"
+          else:
+              vf = scale_pad
+              # Use safe, fixed output tags; source metadata is untrusted.
+              out_primaries = "bt709"
+              out_transfer = "bt709"
+
+          values = {
+              "video_filter": vf,
+              "output_sar": sar_text,
+              "output_dar": f"{target_dar.numerator}:{target_dar.denominator}",
+              "source_dar": f"{dar.numerator}/{dar.denominator}",
+              "active_size": f"{active_w}x{active_h}",
+              "hdr_source": str(hdr).lower(),
+              "output_primaries": out_primaries,
+              "output_transfer": out_transfer,
+          }
+          with open(output_file, "a", encoding="utf-8") as f:
+              for key, value in values.items():
+                  f.write(f"{key}={value}\n")
+          print(json.dumps(values, indent=2))
+          PY
+
+
+      - name: Encode MPEG-2 Program Stream as MPG
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          OUTPUT_FILE="$OUTPUT_DIR/Hivion_9696X.mpg"
+          echo "Encoding to $OUTPUT_FILE"
+          echo "Display aspect ratio: ${{ steps.profile.outputs.output_dar }}"
+          echo "Active image area: ${{ steps.profile.outputs.active_size }}"
+
+          ffmpeg \
+            -hide_banner \
+            -nostdin \
+            -y \
+            -i "$SOURCE_FILE" \
+            -map 0:v:0 \
+            -map 0:a:0 \
+            -map_metadata -1 \
+            -map_chapters -1 \
+            -sn -dn \
+            -vf "${{ steps.profile.outputs.video_filter }}" \
+            -c:v mpeg2video \
+            -pix_fmt yuv420p \
+            -r 25 \
+            -fps_mode cfr \
+            -b:v 4000k \
+            -maxrate:v 7000k \
+            -bufsize:v 1835008 \
+            -g 15 \
+            -bf 2 \
+            -video_format pal \
+            -c:a mp2 \
+            -b:a 192k \
+            -ar 48000 \
+            -ac 2 \
+            -color_range tv \
+            -colorspace bt470bg \
+            -color_primaries "${{ steps.profile.outputs.output_primaries }}" \
+            -color_trc "${{ steps.profile.outputs.output_transfer }}" \
+            -f vob \
+            "$OUTPUT_FILE" \
+            2>&1 | tee "$DIAG_DIR/ffmpeg-encode.log"
+
+          test -s "$OUTPUT_FILE"
+
+      - name: Verify container, codecs and PAL parameters
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          OUTPUT_FILE="$OUTPUT_DIR/Hivion_9696X.mpg"
+
+          ffprobe -v error -show_format -show_streams \
+            -of json "$OUTPUT_FILE" > "$DIAG_DIR/output-probe.json"
+
+          python - "$DIAG_DIR/output-probe.json" "$OUTPUT_DIR" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          probe_path, output_dir = sys.argv[1:]
+          with open(probe_path, encoding="utf-8") as f:
+              data = json.load(f)
+
+          fmt = data.get("format", {})
+          names = set((fmt.get("format_name") or "").split(","))
+          streams = data.get("streams", [])
+          video = next((s for s in streams if s.get("codec_type") == "video"), None)
+          audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+
+          errors = []
+          if "mpeg" not in names:
+              errors.append(f"Unexpected container: {fmt.get('format_name')}")
+          if video is None:
+              errors.append("No video stream in output")
+          else:
+              expected = {
+                  "codec_name": "mpeg2video",
+                  "width": 720,
+                  "height": 576,
+                  "pix_fmt": "yuv420p",
+                  "r_frame_rate": "25/1",
+              }
+              for key, value in expected.items():
+                  actual = video.get(key)
+                  if actual != value:
+                      errors.append(f"Video {key}: expected {value}, got {actual}")
+          if audio is None:
+              errors.append("No audio stream in output")
+          else:
+              expected_audio = {
+                  "codec_name": "mp2",
+                  "sample_rate": "48000",
+                  "channels": 2,
+              }
+              for key, value in expected_audio.items():
+                  actual = audio.get(key)
+                  if actual != value:
+                      errors.append(f"Audio {key}: expected {value}, got {actual}")
+
+          try:
+              duration = float(fmt.get("duration", 0))
+              size = int(fmt.get("size", 0))
+              if duration <= 0 or size < 1000:
+                  errors.append("Output duration or file size is invalid")
+          except (TypeError, ValueError):
+              errors.append("Output duration or file size is missing")
+
+          if errors:
+              print("\n".join(f"ERROR: {e}" for e in errors), file=sys.stderr)
+              raise SystemExit(1)
+
+          print("Container, MPEG-2 video, PAL raster, MP2 audio and stream parameters passed.")
+          PY
+
+          jq '{format: .format.format_name,
+               duration: .format.duration,
+               size: .format.size,
+               streams: [.streams[] | {
+                 codec_type, codec_name, width, height,
+                 pix_fmt, r_frame_rate, sample_aspect_ratio,
+                 display_aspect_ratio, color_primaries, color_transfer,
+                 color_space, sample_rate, channels
+               }]}' "$DIAG_DIR/output-probe.json" \
+            > "$DIAG_DIR/output-summary.json"
+          cat "$DIAG_DIR/output-summary.json"
+
+      - name: Decode the entire MPG to catch damaged output
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          ffmpeg -hide_banner -nostdin -v error -xerror \
+            -i "$OUTPUT_DIR/Hivion_9696X.mpg" \
+            -map 0:v:0 -map 0:a:0 -f null -
+          echo "Full decode check passed." | tee "$DIAG_DIR/full-decode-test.txt"
+
+      - name: Create checksum and final report
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [[ -s "$OUTPUT_DIR/Hivion_9696X.mpg" ]]; then
+            sha256sum "$OUTPUT_DIR/Hivion_9696X.mpg" \
+              > "$OUTPUT_DIR/SHA256SUMS.txt"
+          fi
+
+          {
+            echo "## Hivion 9696X conversion"
+            echo
+            echo "- Hardware reference: S9F2A126"
+            echo "- Firmware noted from device screen: 11.37.2F"
+            echo "- Output extension: .mpg"
+            echo "- Muxer: MPEG-2 Program Stream (VOB muxer)"
+            echo "- Video: MPEG-2, 720x576, 25 fps, YUV420P"
+            echo "- Audio: MP2, 48 kHz, stereo"
+            echo
+            echo "### Files"
+            ls -lh "$OUTPUT_DIR" 2>/dev/null || true
+            echo
+            echo "### Diagnostics"
+            ls -lh "$DIAG_DIR" 2>/dev/null || true
+          } > "$DIAG_DIR/REPORT.md"
+
+          cat "$DIAG_DIR/REPORT.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Hivion MPG artifact
+        if: success()
+        uses: actions/upload-artifact@v7
+        with:
+          name: Hivion-9696X-MPG
+          path: ${{ runner.temp }}/hivion-output/*
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload diagnostics even when a step fails
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: Hivion-9696X-Diagnostics
+          path: ${{ runner.temp }}/hivion-diagnostics/
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 6
