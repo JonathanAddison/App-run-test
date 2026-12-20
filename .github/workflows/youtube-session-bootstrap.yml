@@ -1,0 +1,565 @@
+name: YouTube Session - Interactive Browser Login
+
+on:
+  workflow_dispatch:
+    inputs:
+      access_email:
+        description: Email address that will receive Cloudflare's one-time access PIN
+        required: true
+        type: string
+      login_timeout:
+        description: Minutes available to sign in to YouTube
+        required: true
+        default: "20"
+        type: choice
+        options:
+          - "10"
+          - "15"
+          - "20"
+          - "30"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: youtube-session-bootstrap-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  create-session:
+    name: Open a real Chrome browser and save an encrypted session
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      ACCESS_EMAIL: ${{ inputs.access_email }}
+      LOGIN_TIMEOUT_MINUTES: ${{ inputs.login_timeout }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+
+    steps:
+      - name: Validate required settings
+        shell: bash
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          set -Eeuo pipefail
+          if [[ -z "${GH_PAT:-}" ]]; then
+            echo "::error::Missing repository Actions secret GH_PAT. It must be a fine-grained PAT with Secrets: read and write permission for this repository."
+            exit 1
+          fi
+          if [[ -z "${ACCESS_EMAIL:-}" || ! "$ACCESS_EMAIL" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]]; then
+            echo "::error::Enter a valid email address for Cloudflare's one-time access PIN."
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "::error::Run this workflow from the repository default branch: $DEFAULT_BRANCH"
+            exit 1
+          fi
+          echo "Settings validated. No YouTube credentials or cookies are requested as inputs."
+
+      - name: Install desktop, VNC, Nginx, and Python dependencies
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl gnupg \
+            xvfb x11vnc openbox dbus-x11 \
+            novnc nginx python3-venv
+
+          test -f /usr/share/novnc/vnc.html || {
+            echo "::error::The Ubuntu novnc package did not install /usr/share/novnc/vnc.html"
+            exit 1
+          }
+
+          python3 -m venv "$RUNNER_TEMP/hivion-venv"
+          "$RUNNER_TEMP/hivion-venv/bin/python" -m pip install --disable-pip-version-check --quiet --upgrade pip
+          "$RUNNER_TEMP/hivion-venv/bin/python" -m pip install --disable-pip-version-check --quiet \
+            PyNaCl cryptography websockify yt-dlp
+
+      - name: Install Google Chrome Stable
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          curl -fsSL --retry 4 --retry-delay 2 \
+            https://dl.google.com/linux/linux_signing_key.pub \
+            -o "$RUNNER_TEMP/google-linux-signing-key.pub"
+          sudo install -d -m 0755 /usr/share/keyrings
+          sudo gpg --dearmor --yes \
+            -o /usr/share/keyrings/google-chrome.gpg \
+            "$RUNNER_TEMP/google-linux-signing-key.pub"
+          echo 'deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main' \
+            | sudo tee /etc/apt/sources.list.d/google-chrome.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends google-chrome-stable
+          google-chrome-stable --version
+
+      - name: Prepare a transferable Chrome profile
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PROFILE_DIR="$HOME/.config/google-chrome"
+          mkdir -p "$PROFILE_DIR"
+          # Chromium's BASIC_TEXT backend makes its Linux cookie database decryptable
+          # by yt-dlp on a different GitHub-hosted runner. This file must exist BEFORE
+          # Chrome's first launch; the workflow validates cookie decryption later.
+          touch "$PROFILE_DIR/Disable Local Encryption"
+          chmod 700 "$HOME/.config" "$PROFILE_DIR"
+          echo "PROFILE_DIR=$PROFILE_DIR" >> "$GITHUB_ENV"
+
+      - name: Start virtual desktop and remote browser services
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          Xvfb :99 -screen 0 1365x850x24 -ac +extension RANDR -nolisten tcp \
+            >"$RUNNER_TEMP/xvfb.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/xvfb.pid"
+          export DISPLAY=:99
+          for i in $(seq 1 30); do
+            if kill -0 "$(cat "$RUNNER_TEMP/xvfb.pid")" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          sleep 2
+
+          openbox --sm-disable >"$RUNNER_TEMP/openbox.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/openbox.pid"
+
+          x11vnc -display :99 -localhost -forever -shared -nopw -rfbport 5900 \
+            >"$RUNNER_TEMP/x11vnc.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/x11vnc.pid"
+
+          "$RUNNER_TEMP/hivion-venv/bin/websockify" 127.0.0.1:6080 127.0.0.1:5900 \
+            >"$RUNNER_TEMP/websockify.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/websockify.pid"
+
+          COMPLETE_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+          COMPLETE_FILE="$RUNNER_TEMP/youtube-login-complete"
+          export COMPLETE_TOKEN COMPLETE_FILE
+          cat > "$RUNNER_TEMP/session-control.py" <<'PY'
+          import html
+          import json
+          import os
+          import secrets
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          from pathlib import Path
+
+          TOKEN = os.environ["COMPLETE_TOKEN"]
+          COMPLETE_FILE = Path(os.environ["COMPLETE_FILE"])
+          PAGE = f'''<!doctype html>
+          <html lang="fa" dir="rtl">
+          <head>
+            <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+            <title>YouTube login session</title>
+            <style>
+              *{{box-sizing:border-box}} body{{margin:0;background:#111827;color:#f9fafb;font:16px sans-serif}}
+              header{{padding:14px 16px;background:#1f2937;line-height:1.9}}
+              header strong{{color:#93c5fd}} main{{padding:10px}}
+              .viewer{{width:100%;height:72vh;min-height:420px;border:1px solid #4b5563;border-radius:10px;background:#000}}
+              button{{width:100%;padding:16px;margin-top:12px;border:0;border-radius:10px;background:#15803d;color:white;font-size:17px;font-weight:700}}
+              #status{{padding:10px;line-height:1.8}} small{{color:#cbd5e1}}
+            </style>
+          </head>
+          <body>
+            <header><strong>ورود به YouTube روی مرورگر GitHub Runner</strong><br>
+              ابتدا در پنجرهٔ مرورگر وارد حساب YouTube شو. وقتی تصویر حساب و ورودت را تأیید کردی، دکمهٔ سبز پایین را بزن.
+              <br><small>این صفحه فقط تا پایان همین اجرای Workflow فعال است.</small>
+            </header>
+            <main>
+              <iframe id="viewer" class="viewer" allow="clipboard-read; clipboard-write" title="Remote Chrome"></iframe>
+              <button id="finish" onclick="finishLogin()">ورود کامل شد؛ ذخیرهٔ نشست</button>
+              <div id="status" role="status">در حال اتصال به مرورگر...</div>
+            </main>
+            <script>
+              const p = new URLSearchParams({{
+                host: location.hostname,
+                port: location.port || '443',
+                path: 'websockify',
+                encrypt: 'true',
+                autoconnect: 'true',
+                resize: 'scale',
+                quality: '6',
+                compression: '2'
+              }});
+              document.getElementById('viewer').src = '/vnc.html?' + p.toString();
+              async function finishLogin() {{
+                const b = document.getElementById('finish');
+                const s = document.getElementById('status');
+                b.disabled = true; b.textContent = 'در حال ثبت پایان ورود...';
+                try {{
+                  const r = await fetch('/complete', {{method:'POST', headers:{{'X-Session-Token':'{TOKEN}'}}}});
+                  if (!r.ok) throw new Error('HTTP ' + r.status);
+                  s.textContent = 'درخواست ثبت شد. پنجره را ببند؛ Workflow در حال بررسی و ذخیرهٔ پروفایل است.';
+                }} catch(e) {{
+                  b.disabled = false; b.textContent = 'تلاش دوباره';
+                  s.textContent = 'ثبت انجام نشد: ' + e.message;
+                }}
+              }}
+            </script>
+          </body></html>'''
+
+          class Handler(BaseHTTPRequestHandler):
+              def log_message(self, fmt, *args):
+                  # Never log request headers or session tokens.
+                  pass
+
+              def do_GET(self):
+                  if self.path == "/health":
+                      body = b"ok"
+                      self.send_response(200)
+                      self.send_header("Content-Type", "text/plain")
+                      self.send_header("Content-Length", str(len(body)))
+                      self.end_headers()
+                      self.wfile.write(body)
+                      return
+                  if self.path != "/":
+                      self.send_error(404)
+                      return
+                  body = PAGE.encode("utf-8")
+                  self.send_response(200)
+                  self.send_header("Content-Type", "text/html; charset=utf-8")
+                  self.send_header("Cache-Control", "no-store")
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+
+              def do_POST(self):
+                  if self.path != "/complete":
+                      self.send_error(404)
+                      return
+                  supplied = self.headers.get("X-Session-Token", "")
+                  if not secrets.compare_digest(supplied, TOKEN):
+                      self.send_error(403)
+                      return
+                  COMPLETE_FILE.write_text("complete\n", encoding="utf-8")
+                  body = json.dumps({"ok": True}).encode()
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Cache-Control", "no-store")
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+
+          ThreadingHTTPServer(("127.0.0.1", 8081), Handler).serve_forever()
+          PY
+          python3 "$RUNNER_TEMP/session-control.py" >"$RUNNER_TEMP/session-control.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/session-control.pid"
+
+          sudo tee /etc/nginx/conf.d/youtube-session.conf >/dev/null <<'NGINX'
+          server {
+              listen 127.0.0.1:8080;
+              server_name _;
+              client_max_body_size 1m;
+
+              location = / {
+                  proxy_pass http://127.0.0.1:8081/;
+                  proxy_set_header Host $host;
+              }
+
+              location = /complete {
+                  proxy_pass http://127.0.0.1:8081/complete;
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Session-Token $http_x_session_token;
+              }
+
+              location = /health {
+                  proxy_pass http://127.0.0.1:8081/health;
+              }
+
+              location /websockify {
+                  proxy_pass http://127.0.0.1:6080;
+                  proxy_http_version 1.1;
+                  proxy_set_header Upgrade $http_upgrade;
+                  proxy_set_header Connection "upgrade";
+                  proxy_read_timeout 3600s;
+                  proxy_send_timeout 3600s;
+              }
+
+              location / {
+                  root /usr/share/novnc;
+                  try_files $uri $uri/ =404;
+                  add_header Cache-Control "no-store" always;
+              }
+          }
+          NGINX
+          sudo rm -f /etc/nginx/sites-enabled/default
+          sudo nginx -t
+          sudo systemctl stop nginx >/dev/null 2>&1 || true
+          sudo nginx
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/health >/dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8080/health | grep -qx ok
+
+          google-chrome-stable \
+            --user-data-dir="$PROFILE_DIR" \
+            --password-store=basic \
+            --no-first-run \
+            --no-default-browser-check \
+            --disable-dev-shm-usage \
+            --new-window https://www.youtube.com/ \
+            >"$RUNNER_TEMP/chrome.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/chrome.pid"
+
+          echo "COMPLETE_FILE=$COMPLETE_FILE" >> "$GITHUB_ENV"
+          echo "ACCESS_EMAIL=$ACCESS_EMAIL" >> "$GITHUB_ENV"
+
+      - name: Create a protected Cloudflare Quick Tunnel
+        id: tunnel
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          curl -fsSL --retry 5 --retry-delay 2 \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+            -o "$RUNNER_TEMP/cloudflared"
+          sudo install -m 0755 "$RUNNER_TEMP/cloudflared" /usr/local/bin/cloudflared
+
+          VERSION="$(cloudflared --version 2>&1)"
+          echo "$VERSION"
+          VERSION="$VERSION" python3 - <<'PY'
+          import os, re, sys
+          m = re.search(r'(20\d{2})\.(\d+)\.(\d+)', os.environ['VERSION'])
+          if not m or tuple(map(int, m.groups())) < (2026, 9, 3):
+              print('::error::cloudflared 2026.9.3 or newer is required for protected Quick Tunnels (--allowed-mail).')
+              sys.exit(1)
+          PY
+
+          nohup cloudflared tunnel \
+            --url http://127.0.0.1:8080 \
+            --allowed-mail "$ACCESS_EMAIL" \
+            --no-autoupdate \
+            >"$RUNNER_TEMP/cloudflared.log" 2>&1 &
+          CLOUDFLARED_PID=$!
+          echo "$CLOUDFLARED_PID" > "$RUNNER_TEMP/cloudflared.pid"
+
+          TUNNEL_URL=""
+          for i in $(seq 1 90); do
+            TUNNEL_URL="$(grep -Eo 'https://[A-Za-z0-9-]+\.trycloudflare\.com' "$RUNNER_TEMP/cloudflared.log" | tail -n 1 || true)"
+            if [[ -n "$TUNNEL_URL" ]]; then break; fi
+            if ! kill -0 "$CLOUDFLARED_PID" 2>/dev/null; then
+              tail -n 80 "$RUNNER_TEMP/cloudflared.log" || true
+              echo "::error::cloudflared stopped before creating the tunnel."
+              exit 1
+            fi
+            sleep 2
+          done
+
+          if [[ -z "$TUNNEL_URL" ]]; then
+            tail -n 100 "$RUNNER_TEMP/cloudflared.log" || true
+            echo "::error::Could not obtain a trycloudflare.com URL."
+            exit 1
+          fi
+
+          echo "tunnel_url=$TUNNEL_URL" >> "$GITHUB_OUTPUT"
+          {
+            echo "## YouTube sign-in browser is ready"
+            echo
+            echo "**Open this protected link on your phone:** $TUNNEL_URL"
+            echo
+            echo "1. Cloudflare will send the one-time PIN to: $ACCESS_EMAIL."
+            echo "2. After verification, the remote Chrome browser will appear. Sign in to YouTube there."
+            echo "3. When you can see your signed-in YouTube account, press **ورود کامل شد؛ ذخیرهٔ نشست** below the browser."
+            echo "4. Keep this workflow running until it finishes. The login window remains open for $LOGIN_TIMEOUT_MINUTES minutes."
+            echo
+            echo "The session is not written to a public/plaintext artifact. It is encrypted before upload."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=Open the remote YouTube browser::$TUNNEL_URL"
+
+      - name: Wait for the user to finish YouTube sign-in
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          DEADLINE=$((SECONDS + LOGIN_TIMEOUT_MINUTES * 60))
+          echo "The protected browser link is available in this run's Summary."
+          while [[ ! -f "$COMPLETE_FILE" ]]; do
+            if (( SECONDS >= DEADLINE )); then
+              echo "::error::Login window timed out. Run this workflow again and finish sign-in before the timeout."
+              exit 1
+            fi
+            if [[ -f "$RUNNER_TEMP/cloudflared.pid" ]] && ! kill -0 "$(cat "$RUNNER_TEMP/cloudflared.pid")" 2>/dev/null; then
+              tail -n 80 "$RUNNER_TEMP/cloudflared.log" || true
+              echo "::error::Cloudflare Tunnel stopped while waiting for sign-in."
+              exit 1
+            fi
+            sleep 5
+          done
+          echo "The browser reported that sign-in is complete. Checking the profile now."
+
+      - name: Close Chrome and stop the public tunnel
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          if [[ -f "$RUNNER_TEMP/chrome.pid" ]]; then
+            kill -TERM "$(cat "$RUNNER_TEMP/chrome.pid")" 2>/dev/null
+            sleep 5
+          fi
+          if [[ -f "$RUNNER_TEMP/cloudflared.pid" ]]; then kill "$(cat "$RUNNER_TEMP/cloudflared.pid")" 2>/dev/null; fi
+          if [[ -f "$RUNNER_TEMP/websockify.pid" ]]; then kill "$(cat "$RUNNER_TEMP/websockify.pid")" 2>/dev/null; fi
+          if [[ -f "$RUNNER_TEMP/x11vnc.pid" ]]; then kill "$(cat "$RUNNER_TEMP/x11vnc.pid")" 2>/dev/null; fi
+          if [[ -f "$RUNNER_TEMP/session-control.pid" ]]; then kill "$(cat "$RUNNER_TEMP/session-control.pid")" 2>/dev/null; fi
+          sudo nginx -s quit >/dev/null 2>&1
+          true
+
+      - name: Verify that yt-dlp can decrypt the transferred Google session cookies
+        if: success()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          "$RUNNER_TEMP/hivion-venv/bin/python" - <<'PY'
+          import os
+          from yt_dlp.cookies import extract_cookies_from_browser
+
+          profile = os.environ['PROFILE_DIR']
+          jar = extract_cookies_from_browser('chrome', profile, keyring='basictext')
+          cookies = list(jar)
+          if not cookies:
+              raise SystemExit('No cookies could be decrypted from the Chrome profile.')
+
+          auth_names = {
+              'SAPISID', 'APISID', 'SID', 'HSID',
+              '__Secure-1PSID', '__Secure-3PSID',
+              '__Secure-1PSIDTS', '__Secure-3PSIDTS',
+              '__Secure-1PAPISID', '__Secure-3PAPISID',
+              '__Secure-1PSIDCC', '__Secure-3PSIDCC',
+          }
+          auth_domains = ('google.com', 'youtube.com')
+          has_google_session = any(
+              cookie.name in auth_names and any(
+                  cookie.domain.lstrip('.') == domain or cookie.domain.lstrip('.').endswith('.' + domain)
+                  for domain in auth_domains
+              )
+              for cookie in cookies
+          )
+          if not has_google_session:
+              raise SystemExit(
+                  'Chrome cookies were readable, but no recognized Google/YouTube sign-in cookie was found. '
+                  'The account may not have been fully signed in; rerun and check the account avatar before pressing Finish.'
+              )
+          print(f'PASS: yt-dlp decrypted {len(cookies)} browser cookies and found a Google/YouTube sign-in cookie. Values were not printed.')
+          PY
+
+      - name: Remove disposable browser caches and create an encrypted profile archive
+        if: success()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          rm -f "$PROFILE_DIR"/SingletonLock "$PROFILE_DIR"/SingletonCookie "$PROFILE_DIR"/SingletonSocket
+          find "$PROFILE_DIR" -type d \( \
+            -name 'Cache' -o -name 'Code Cache' -o -name 'GPUCache' -o \
+            -name 'DawnCache' -o -name 'GrShaderCache' -o -name 'ShaderCache' \
+          \) -prune -exec rm -rf {} +
+
+          tar -C "$HOME/.config" -czf "$RUNNER_TEMP/youtube-profile.tar.gz" google-chrome
+          test -s "$RUNNER_TEMP/youtube-profile.tar.gz"
+
+          SESSION_ENCRYPTION_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+          echo "::add-mask::$SESSION_ENCRYPTION_KEY"
+          echo "SESSION_ENCRYPTION_KEY=$SESSION_ENCRYPTION_KEY" >> "$GITHUB_ENV"
+          export SESSION_ENCRYPTION_KEY
+
+          "$RUNNER_TEMP/hivion-venv/bin/python" - <<'PY'
+          import os
+          from pathlib import Path
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+          key = bytes.fromhex(os.environ['SESSION_ENCRYPTION_KEY'])
+          nonce = os.urandom(12)
+          plain = Path(os.environ['RUNNER_TEMP'], 'youtube-profile.tar.gz').read_bytes()
+          aad = b'hivion-youtube-session-v1:' + os.environ['GITHUB_REPOSITORY'].encode()
+          encrypted = b'YTSESS01' + nonce + AESGCM(key).encrypt(nonce, plain, aad)
+          Path(os.environ['RUNNER_TEMP'], 'youtube-profile.tar.gz.aesgcm').write_bytes(encrypted)
+          print(f'Encrypted Chrome profile archive: {len(encrypted)} bytes. Plaintext archive remains only on this temporary runner.')
+          PY
+          rm -f "$RUNNER_TEMP/youtube-profile.tar.gz"
+
+      - name: Upload the encrypted browser profile
+        if: success()
+        uses: actions/upload-artifact@v7
+        with:
+          name: youtube-session-encrypted
+          path: ${{ runner.temp }}/youtube-profile.tar.gz.aesgcm
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+      - name: Save the decryption key in a repository Actions secret
+        if: success()
+        shell: bash
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -Eeuo pipefail
+          "$RUNNER_TEMP/hivion-venv/bin/python" - <<'PY'
+          import base64
+          import json
+          import os
+          import urllib.error
+          import urllib.request
+          from nacl.public import PublicKey, SealedBox
+
+          token = os.environ['GH_PAT']
+          owner_repo = os.environ['GITHUB_REPOSITORY']
+          secret_value = os.environ['SESSION_ENCRYPTION_KEY']
+          if not token or len(secret_value) != 64:
+              raise SystemExit('GH_PAT or generated session key is missing.')
+
+          base = f'https://api.github.com/repos/{owner_repo}/actions/secrets'
+          headers = {
+              'Accept': 'application/vnd.github+json',
+              'Authorization': f'Bearer {token}',
+              'X-GitHub-Api-Version': '2026-03-10',
+              'Content-Type': 'application/json',
+              'User-Agent': 'hivion-youtube-session-workflow',
+          }
+
+          def api(url, method='GET', payload=None):
+              data = None if payload is None else json.dumps(payload).encode()
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as response:
+                      return response.status, response.read()
+              except urllib.error.HTTPError as error:
+                  details = error.read().decode('utf-8', 'replace')
+                  raise SystemExit(f'GitHub secret API failed ({error.code}): {details[:500]}')
+
+          status, raw = api(base + '/public-key')
+          public_data = json.loads(raw)
+          public_key = PublicKey(base64.b64decode(public_data['key']))
+          encrypted_value = base64.b64encode(SealedBox(public_key).encrypt(secret_value.encode())).decode()
+          payload = {'encrypted_value': encrypted_value, 'key_id': public_data['key_id']}
+          status, _ = api(base + '/YOUTUBE_SESSION_KEY', method='PUT', payload=payload)
+          if status not in (201, 204):
+              raise SystemExit(f'Unexpected GitHub secret API status: {status}')
+          print('Repository secret YOUTUBE_SESSION_KEY was created/updated. Its value was not printed.')
+          PY
+
+      - name: Remove plaintext browser profile and temporary session files
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          rm -rf "$HOME/.config/google-chrome" "$RUNNER_TEMP/hivion-venv"
+          rm -f "$RUNNER_TEMP/youtube-profile.tar.gz" "$RUNNER_TEMP/youtube-profile.tar.gz.aesgcm"
+          rm -f "$RUNNER_TEMP/session-control.py" "$RUNNER_TEMP/session-control.log"
+          rm -f "$RUNNER_TEMP/cloudflared.log" "$RUNNER_TEMP/chrome.log"
+          true
+
+      - name: Final status
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${{ job.status }}" == "success" ]]; then
+            {
+              echo "## YouTube session saved"
+              echo
+              echo "The encrypted Chrome profile is available as artifact **youtube-session-encrypted** for 7 days."
+              echo "The decryption key is stored in the repository Actions secret **YOUTUBE_SESSION_KEY**."
+              echo "Now run **Hivion 9696X - Download and Convert** and enter the YouTube URL."
+              echo "The second workflow restores the profile on its own fresh GitHub-hosted runner."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The session workflow did not complete successfully. Do not start the converter until this run succeeds." >> "$GITHUB_STEP_SUMMARY"
+          fi

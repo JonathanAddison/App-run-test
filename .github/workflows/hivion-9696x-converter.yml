@@ -1,371 +1,323 @@
-name: Hivion 9696X YouTube Converter
+name: Hivion 9696X - Download and Convert
 
 on:
   workflow_dispatch:
     inputs:
       video_url:
-        description: YouTube video URL
+        description: YouTube video URL to download using the saved browser session
         required: true
         type: string
       max_height:
-        description: Maximum source resolution
+        description: Maximum download height
         required: true
+        default: "1080"
         type: choice
         options:
-          - '480'
-          - '720'
-          - '1080'
-        default: '1080'
+          - "360"
+          - "480"
+          - "720"
+          - "1080"
       aspect_ratio:
-        description: Output display aspect ratio
+        description: Output aspect ratio for the Hivion-compatible MPG
         required: true
+        default: "16:9"
         type: choice
         options:
-          - '16:9'
-          - '4:3'
-        default: '16:9'
+          - "16:9"
+          - "4:3"
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
-  group: hivion-converter-${{ github.ref }}
+  group: hivion-youtube-converter-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   convert:
-    name: Download and convert for Hivion 9696X
+    name: Restore encrypted session, download, and convert to MPG
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
-
+    timeout-minutes: 180
     env:
       VIDEO_URL: ${{ inputs.video_url }}
       MAX_HEIGHT: ${{ inputs.max_height }}
       ASPECT_RATIO: ${{ inputs.aspect_ratio }}
-      WORK_DIR: .hivion-work
-      DIAG_DIR: diagnostics
-      OUTPUT_DIR: output
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      WORK_DIR: ${{ runner.temp }}/hivion-work
+      OUTPUT_DIR: ${{ runner.temp }}/hivion-output
+      DIAG_DIR: ${{ runner.temp }}/hivion-diagnostics
 
     steps:
-      - name: Prepare runner and install FFmpeg
+      - name: Validate required session secret and branch
+        shell: bash
+        env:
+          SESSION_ENCRYPTION_KEY: ${{ secrets.YOUTUBE_SESSION_KEY }}
+        run: |
+          set -Eeuo pipefail
+          if [[ -z "${SESSION_ENCRYPTION_KEY:-}" ]]; then
+            echo "::error::Missing repository secret YOUTUBE_SESSION_KEY. Run the YouTube Session - Interactive Browser Login workflow successfully first."
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "::error::Run this workflow from the repository default branch: $DEFAULT_BRANCH"
+            exit 1
+          fi
+
+      - name: Find the latest successful browser-login run
+        id: session-run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          RUN_ID="$(gh api \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/youtube-session-bootstrap.yml/runs?branch=$DEFAULT_BRANCH&event=workflow_dispatch&status=success&per_page=20" \
+            --jq '.workflow_runs | map(select(.conclusion == "success")) | sort_by(.created_at) | last | .id // empty')"
+          if [[ -z "$RUN_ID" ]]; then
+            echo "::error::No successful YouTube Session workflow was found on the default branch. Run the login workflow first."
+            exit 1
+          fi
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "Using the latest successful YouTube login run: $RUN_ID"
+
+      - name: Download the encrypted browser profile from that run
+        uses: actions/download-artifact@v8
+        with:
+          name: youtube-session-encrypted
+          path: ${{ runner.temp }}/youtube-session-artifact
+          run-id: ${{ steps.session-run.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Decrypt and restore the Chrome profile
+        shell: bash
+        env:
+          SESSION_ENCRYPTION_KEY: ${{ secrets.YOUTUBE_SESSION_KEY }}
+        run: |
+          set -Eeuo pipefail
+          test -s "$RUNNER_TEMP/youtube-session-artifact/youtube-profile.tar.gz.aesgcm" || {
+            echo "::error::The encrypted browser artifact is missing or expired. Run the first workflow again."
+            exit 1
+          }
+
+          python3 -m venv "$RUNNER_TEMP/hivion-venv"
+          "$RUNNER_TEMP/hivion-venv/bin/python" -m pip install --disable-pip-version-check --quiet --upgrade pip
+          "$RUNNER_TEMP/hivion-venv/bin/python" -m pip install --disable-pip-version-check --quiet cryptography
+
+          "$RUNNER_TEMP/hivion-venv/bin/python" - <<'PY'
+          import os
+          from pathlib import Path
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+          key_hex = os.environ.get('SESSION_ENCRYPTION_KEY', '')
+          if len(key_hex) != 64:
+              raise SystemExit('YOUTUBE_SESSION_KEY is malformed or missing.')
+          key = bytes.fromhex(key_hex)
+          source = Path(os.environ['RUNNER_TEMP'], 'youtube-session-artifact', 'youtube-profile.tar.gz.aesgcm')
+          blob = source.read_bytes()
+          if len(blob) < 36 or blob[:8] != b'YTSESS01':
+              raise SystemExit('Encrypted session artifact has an invalid header.')
+          nonce, ciphertext = blob[8:20], blob[20:]
+          aad = b'hivion-youtube-session-v1:' + os.environ['GITHUB_REPOSITORY'].encode()
+          try:
+              plain = AESGCM(key).decrypt(nonce, ciphertext, aad)
+          except Exception as exc:
+              raise SystemExit('Could not authenticate/decrypt the session. Re-run the first workflow to create a matching artifact and key.') from exc
+          Path(os.environ['RUNNER_TEMP'], 'youtube-profile.tar.gz').write_bytes(plain)
+          print(f'Authenticated encrypted session restored ({len(plain)} bytes).')
+          PY
+
+          mkdir -p "$HOME/.config"
+          "$RUNNER_TEMP/hivion-venv/bin/python" - <<'PY'
+          import os, tarfile
+          from pathlib import Path
+          archive = Path(os.environ['RUNNER_TEMP'], 'youtube-profile.tar.gz')
+          destination = Path.home() / '.config'
+          root = destination.resolve()
+          with tarfile.open(archive, 'r:gz') as tf:
+              for member in tf.getmembers():
+                  target = (destination / member.name).resolve()
+                  if target != root and root not in target.parents:
+                      raise SystemExit(f'Unsafe path in session archive: {member.name!r}')
+              tf.extractall(destination, filter='data')
+          profile = destination / 'google-chrome'
+          if not (profile / 'Disable Local Encryption').exists():
+              raise SystemExit('Restored Chrome profile is missing the portable-cookie backend marker.')
+          if not any(profile.glob('*/Network/Cookies')) and not any(profile.glob('*/Cookies')):
+              raise SystemExit('Restored Chrome profile contains no cookie database.')
+          print('Chrome profile restored and cookie database found.')
+          PY
+          rm -f "$RUNNER_TEMP/youtube-profile.tar.gz" "$RUNNER_TEMP/youtube-session-artifact/youtube-profile.tar.gz.aesgcm"
+
+      - name: Install yt-dlp with JavaScript challenge support
+        uses: AnimMouse/setup-yt-dlp@v3
+        with:
+          nightly: true
+          ffmpeg: false
+          aria2: false
+          ejs-node: true
+
+      - name: Install FFmpeg
         shell: bash
         run: |
           set -Eeuo pipefail
-          mkdir -p "$WORK_DIR" "$DIAG_DIR" "$OUTPUT_DIR"
-
-          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends ffmpeg
-          fi
-
-          python3 --version
-          ffmpeg -version | head -n 2
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          mkdir -p "$WORK_DIR/download" "$OUTPUT_DIR" "$DIAG_DIR"
+          ffmpeg -version | head -n 1
           ffprobe -version | head -n 1
 
-      - name: Set up Node.js for YouTube.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
+      - name: Validate the YouTube URL
+        id: validate
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          import os, re, sys
+          from urllib.parse import urlparse, parse_qs
 
-      - name: Download with YouTube.js InnerTube clients
+          raw = os.environ['VIDEO_URL'].strip()
+          u = urlparse(raw)
+          host = (u.hostname or '').lower()
+          video_id = None
+          if host in ('youtu.be', 'www.youtu.be'):
+              video_id = u.path.strip('/').split('/')[0]
+          elif host == 'youtube.com' or host.endswith('.youtube.com'):
+              if u.path == '/watch':
+                  video_id = parse_qs(u.query).get('v', [None])[0]
+              elif u.path.startswith(('/shorts/', '/live/', '/embed/')):
+                  parts = u.path.strip('/').split('/')
+                  video_id = parts[1] if len(parts) > 1 else None
+          if not video_id or not re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id):
+              print('::error::Invalid or unsupported YouTube video URL.')
+              sys.exit(2)
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+              f.write(f'video_id={video_id}\n')
+          print(f'Validated YouTube video ID: {video_id}')
+          PY
+
+      - name: Download YouTube video using the restored browser session
         id: download
         shell: bash
         run: |
           set -Eeuo pipefail
+          PROFILE_DIR="$HOME/.config/google-chrome"
+          COOKIE_SPEC="chrome+basictext:$PROFILE_DIR"
+          VIDEO_ID="${{ steps.validate.outputs.video_id }}"
 
-          node --version
-          npm --version
-          cd "$RUNNER_TEMP"
-          npm init -y >/dev/null
-          npm install --no-audit --no-fund --save-exact youtubei.js@18.3.0
+          # The profile is closed and was created with Chromium's BASIC_TEXT cookie backend.
+          # yt-dlp reads the actual browser database directly; no plaintext cookies file is exported.
+          set +x
+          yt-dlp \
+            --ignore-config \
+            --no-warnings \
+            --no-playlist \
+            --newline \
+            --cookies-from-browser "$COOKIE_SPEC" \
+            --js-runtimes node \
+            --retries 10 \
+            --fragment-retries 10 \
+            --retry-sleep "http:exp=2:20" \
+            --socket-timeout 30 \
+            --extractor-retries 5 \
+            --format "bv*[height<=${MAX_HEIGHT}][ext=mp4]+ba[ext=m4a]/b[height<=${MAX_HEIGHT}][ext=mp4]/bv*[height<=${MAX_HEIGHT}]+ba/b[height<=${MAX_HEIGHT}]" \
+            --merge-output-format mp4 \
+            --output "$WORK_DIR/download/%(id)s.%(ext)s" \
+            --print-to-file after_move:filepath "$WORK_DIR/source-path.txt" \
+            "$VIDEO_URL"
 
-          cat > "$RUNNER_TEMP/hivion_downloader.mjs" <<'NODE'
-          import { Innertube } from 'youtubei.js';
-          import { createWriteStream, appendFileSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
-          import { Readable } from 'node:stream';
-          import { pipeline } from 'node:stream/promises';
-          import { execFileSync } from 'node:child_process';
-          import path from 'node:path';
-
-          const log = (message) => console.log(`[youtube.js] ${message}`);
-          const videoUrl = process.env.VIDEO_URL || '';
-          const maxHeight = Number(process.env.MAX_HEIGHT || 1080);
-          const workDir = path.resolve(process.env.WORK_DIR || '.hivion-work');
-          const diagDir = path.resolve(process.env.DIAG_DIR || 'diagnostics');
-          mkdirSync(workDir, { recursive: true });
-          mkdirSync(diagDir, { recursive: true });
-
-          function extractVideoId(raw) {
-            let url;
-            try { url = new URL(raw); } catch { throw new Error('Invalid video URL'); }
-            const host = url.hostname.toLowerCase();
-            if (url.protocol !== 'https:' || !(host === 'youtu.be' || host === 'youtube.com' || host.endsWith('.youtube.com'))) {
-              throw new Error('Only standard HTTPS YouTube URLs are accepted');
-            }
-            let id = '';
-            if (host === 'youtu.be') id = url.pathname.split('/').filter(Boolean)[0] || '';
-            else if (url.pathname === '/watch') id = url.searchParams.get('v') || '';
-            else id = url.pathname.match(/^\/(?:shorts|embed|live|v)\/([A-Za-z0-9_-]{11})(?:\/|$)/)?.[1] || '';
-            if (!/^[A-Za-z0-9_-]{11}$/.test(id)) throw new Error('Could not extract an 11-character YouTube video ID');
-            return id;
+          test -s "$WORK_DIR/source-path.txt" || {
+            echo "::error::yt-dlp did not create a source-path record. Check the YouTube sign-in session and the download log."
+            exit 1
           }
+          SOURCE_PATH="$(tail -n 1 "$WORK_DIR/source-path.txt")"
+          test -s "$SOURCE_PATH"
+          ffprobe -v error -show_entries format=duration,size -of json "$SOURCE_PATH" \
+            > "$DIAG_DIR/source-probe.json"
+          echo "source_path=$SOURCE_PATH" >> "$GITHUB_OUTPUT"
+          echo "The source video downloaded and passed ffprobe validation."
 
-          async function writeWebStream(webStream, destination) {
-            if (!webStream || typeof webStream.getReader !== 'function') throw new Error('YouTube.js did not return a Web ReadableStream');
-            await pipeline(Readable.fromWeb(webStream), createWriteStream(destination));
-            const size = statSync(destination).size;
-            if (size < 1024) throw new Error(`Downloaded track is too small (${size} bytes)`);
-            return size;
-          }
-
-          function mimeBase(format) {
-            return String(format.mime_type || '').split(';', 1)[0].trim().toLowerCase();
-          }
-
-          function isDrm(format) {
-            return Boolean((format.drm_families && format.drm_families.length) || format.drm_track_type || format.fair_play_key_uri);
-          }
-
-          function inspectSource(file) {
-            const raw = execFileSync('ffprobe', [
-              '-v', 'error', '-show_entries', 'format=duration,size:stream=codec_type,codec_name,width,height',
-              '-of', 'json', file
-            ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 90000 });
-            const data = JSON.parse(raw);
-            const streams = data.streams || [];
-            const kinds = new Set(streams.map((item) => item.codec_type));
-            const duration = Number(data.format?.duration || 0);
-            const size = Number(data.format?.size || statSync(file).size);
-            if (!kinds.has('video') || !kinds.has('audio')) throw new Error('Downloaded source does not contain both video and audio');
-            if (!(duration > 0) || size < 1024) throw new Error('Downloaded source has invalid duration or size');
-            return { duration_seconds: duration, bytes: size, streams };
-          }
-
-          async function main() {
-            const videoId = extractVideoId(videoUrl);
-            if (![480, 720, 1080].includes(maxHeight)) throw new Error('MAX_HEIGHT must be 480, 720 or 1080');
-            const sourcePath = path.join(workDir, `${videoId}_source.mkv`);
-            const temporaryFiles = [
-              sourcePath,
-              path.join(workDir, `${videoId}_video_track.mp4`),
-              path.join(workDir, `${videoId}_video_track.webm`),
-              path.join(workDir, `${videoId}_audio_track.m4a`),
-              path.join(workDir, `${videoId}_audio_track.webm`),
-              path.join(workDir, `${videoId}_source.mp4`),
-              path.join(workDir, `${videoId}_source.webm`)
-            ];
-            for (const file of temporaryFiles) rmSync(file, { force: true });
-
-            log(`Video ID: ${videoId}; max resolution: ${maxHeight}p`);
-            const yt = await Innertube.create({ lang: 'en', location: 'US' });
-            const clients = ['TV_EMBEDDED', 'TV_SIMPLY', 'TV', 'WEB_EMBEDDED', 'YTMUSIC', 'ANDROID_VR', 'IOS', 'MWEB', 'WEB'];
-            const failures = [];
-
-            for (const client of clients) {
-              try {
-                log(`Trying InnerTube client ${client}`);
-                const info = await yt.getBasicInfo(videoId, { client });
-                const status = info.playability_status?.status;
-                if (status && status !== 'OK') {
-                  const reason = info.playability_status?.reason || status;
-                  throw new Error(`playability=${status}: ${String(reason).slice(0, 180)}`);
-                }
-
-                const streaming = info.streaming_data;
-                if (!streaming) throw new Error('No streaming_data in player response');
-                const all = [ ...(streaming.formats || []), ...(streaming.adaptive_formats || []) ];
-                const formats = [...new Map(all.filter((item) => item && Number(item.itag) > 0).map((item) => [item.itag, item])).values()];
-
-                const videoOnly = formats.filter((item) =>
-                  item.has_video && !item.has_audio && Number(item.height) > 0 && Number(item.height) <= maxHeight &&
-                  /^video\/(?:mp4|webm)$/.test(mimeBase(item)) && !isDrm(item)
-                ).sort((a, b) => Number(b.height) - Number(a.height) || Number(b.bitrate) - Number(a.bitrate));
-
-                const audioOnly = formats.filter((item) =>
-                  item.has_audio && !item.has_video && /^audio\/(?:mp4|webm)$/.test(mimeBase(item)) && !isDrm(item)
-                ).sort((a, b) => Number(Boolean(b.is_original)) - Number(Boolean(a.is_original)) || Number(b.bitrate) - Number(a.bitrate));
-
-                const muxed = formats.filter((item) =>
-                  item.has_video && item.has_audio && Number(item.height) > 0 && Number(item.height) <= maxHeight &&
-                  /^(?:video)\/(?:mp4|webm)$/.test(mimeBase(item)) && !isDrm(item)
-                ).sort((a, b) => Number(b.height) - Number(a.height) || Number(b.bitrate) - Number(a.bitrate));
-
-                if (videoOnly.length && audioOnly.length) {
-                  const video = videoOnly[0];
-                  const audio = audioOnly[0];
-                  const videoPath = path.join(workDir, `${videoId}_video_track.${mimeBase(video) === 'video/webm' ? 'webm' : 'mp4'}`);
-                  const audioPath = path.join(workDir, `${videoId}_audio_track.${mimeBase(audio) === 'audio/webm' ? 'webm' : 'm4a'}`);
-                  log(`${client}: selected separate tracks, ${video.height}p, itags ${video.itag}/${audio.itag}`);
-                  await writeWebStream(await info.download({ itag: video.itag, type: 'video' }), videoPath);
-                  await writeWebStream(await info.download({ itag: audio.itag, type: 'audio' }), audioPath);
-                  execFileSync('ffmpeg', [
-                    '-hide_banner', '-loglevel', 'error', '-y',
-                    '-i', videoPath, '-i', audioPath,
-                    '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy', '-shortest', sourcePath
-                  ], { stdio: ['ignore', 'pipe', 'pipe'], timeout: 240000 });
-                } else if (muxed.length) {
-                  const format = muxed[0];
-                  log(`${client}: selected muxed stream, ${format.height}p, itag ${format.itag}`);
-                  const muxedPath = path.join(workDir, `${videoId}_source.${mimeBase(format) === 'video/webm' ? 'webm' : 'mp4'}`);
-                  rmSync(muxedPath, { force: true });
-                  await writeWebStream(await info.download({ itag: format.itag, type: 'video+audio' }), muxedPath);
-                  const probe = inspectSource(muxedPath);
-                  appendFileSync(process.env.GITHUB_OUTPUT, `source_path=${muxedPath}\nvideo_id=${videoId}\n`);
-                  writeFileSync(path.join(diagDir, 'youtube-download-report.json'), JSON.stringify({
-                    video_id: videoId, title: info.basic_info?.title || '', client,
-                    mode: 'muxed', selected_height: format.height, itag: format.itag, ...probe
-                  }, null, 2));
-                  log(`SUCCESS: ${probe.bytes.toLocaleString()} bytes, ${probe.duration_seconds.toFixed(1)} seconds`);
-                  return;
-                } else {
-                  throw new Error(`No usable MP4/WebM formats <= ${maxHeight}p`);
-                }
-
-                const probe = inspectSource(sourcePath);
-                const title = String(info.basic_info?.title || '').slice(0, 300);
-                writeFileSync(path.join(diagDir, 'youtube-download-report.json'), JSON.stringify({
-                  video_id: videoId, title, client, mode: 'separate', selected_height: videoOnly[0].height,
-                  video_itag: videoOnly[0].itag, audio_itag: audioOnly[0].itag, ...probe
-                }, null, 2));
-                appendFileSync(process.env.GITHUB_OUTPUT, `source_path=${sourcePath}\nvideo_id=${videoId}\n`);
-                log(`SUCCESS: ${probe.bytes.toLocaleString()} bytes, ${probe.duration_seconds.toFixed(1)} seconds`);
-                return;
-              } catch (error) {
-                for (const file of temporaryFiles) rmSync(file, { force: true });
-                const message = String(error?.message || error).replace(/[\r\n]+/g, ' ').slice(0, 260);
-                failures.push({ client, error: message });
-                log(`${client} failed: ${message}`);
-              }
-            }
-
-            writeFileSync(path.join(diagDir, 'youtube-download-failures.json'), JSON.stringify({ video_id: videoId, failures }, null, 2));
-            throw new Error(`All ${clients.length} InnerTube clients failed; see diagnostics/youtube-download-failures.json`);
-          }
-
-          main().catch((error) => {
-            log(`FATAL: ${error?.stack || error}`);
-            process.exitCode = 1;
-          });
-          NODE
-
-          node "$RUNNER_TEMP/hivion_downloader.mjs"
-
-      - name: Convert to PAL MPEG-2 Program Stream for Hivion
+      - name: Convert to Hivion 9696X MPEG Program Stream
         id: convert
         shell: bash
         env:
           SOURCE_PATH: ${{ steps.download.outputs.source_path }}
+          VIDEO_ID: ${{ steps.validate.outputs.video_id }}
         run: |
           set -Eeuo pipefail
-
-          if [[ -z "$SOURCE_PATH" || ! -s "$SOURCE_PATH" ]]; then
-            echo "::error::Downloaded source file is missing"
-            exit 1
-          fi
-
           case "$ASPECT_RATIO" in
             "16:9") SAR="64/45" ;;
             "4:3")  SAR="16/15" ;;
-            *) echo "::error::Unsupported aspect ratio"; exit 1 ;;
+            *) echo "::error::Unsupported aspect ratio"; exit 2 ;;
           esac
 
-          VIDEO_ID="${{ steps.download.outputs.video_id }}"
-          OUTPUT_FILE="$OUTPUT_DIR/${VIDEO_ID}.mpg"
-          FILTER="scale=720:576:flags=lanczos,setsar=${SAR},fps=25,format=yuv420p"
+          OUT="$OUTPUT_DIR/${VIDEO_ID}_Hivion.mpg"
+          ffmpeg -hide_banner -y -i "$SOURCE_PATH" \
+            -map 0:v:0 -map 0:a:0? \
+            -vf "scale=720:576:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=720:576:(ow-iw)/2:(oh-ih)/2,setsar=${SAR}" \
+            -r 25 -fps_mode cfr \
+            -c:v mpeg2video -pix_fmt yuv420p \
+            -b:v 6000k -maxrate 9000k -bufsize 1835008 \
+            -aspect "$ASPECT_RATIO" \
+            -c:a mp2 -b:a 192k -ar 48000 -ac 2 \
+            -f vob "$OUT"
+          test -s "$OUT"
 
-          echo "Source: $SOURCE_PATH"
-          echo "Output: $OUTPUT_FILE"
-          echo "PAL 720x576 / 25 fps / MPEG-2 video / MP2 stereo / SAR $SAR"
+          ffprobe -v error -show_entries \
+            format=format_name,duration,size:stream=codec_type,codec_name,width,height,r_frame_rate,sample_rate,channels,sample_aspect_ratio,display_aspect_ratio \
+            -of json "$OUT" > "$DIAG_DIR/output-probe.json"
 
-          ffmpeg \
-            -hide_banner \
-            -y \
-            -i "$SOURCE_PATH" \
-            -map 0:v:0 \
-            -map 0:a:0 \
-            -sn -dn \
-            -vf "$FILTER" \
-            -c:v mpeg2video \
-            -pix_fmt yuv420p \
-            -b:v 5000k \
-            -maxrate 8000k \
-            -bufsize 1835k \
-            -g 15 \
-            -bf 2 \
-            -c:a mp2 \
-            -b:a 192k \
-            -ar 48000 \
-            -ac 2 \
-            -f vob \
-            "$OUTPUT_FILE" 2>&1 | tee "$DIAG_DIR/ffmpeg-conversion.log"
-
-          test -s "$OUTPUT_FILE"
-
-          ffprobe \
-            -v error \
-            -show_entries format=format_name,duration,size:stream=codec_type,codec_name,width,height,sample_aspect_ratio,avg_frame_rate,sample_rate,channels \
-            -of json \
-            "$OUTPUT_FILE" > "$DIAG_DIR/output-probe.json"
-
-          python3 - "$DIAG_DIR/output-probe.json" <<'PY'
-          import json
-          import os
-          import sys
-          from pathlib import Path
-
-          data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-          streams = data.get("streams", [])
-          video = next((s for s in streams if s.get("codec_type") == "video"), None)
-          audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
-          if not video or not audio:
-              raise SystemExit("Output must contain both video and audio")
-          expected_sar = "64:45" if os.environ.get("ASPECT_RATIO") == "16:9" else "16:15"
-          container = str(data.get("format", {}).get("format_name", ""))
-          checks = {
-              "MPEG program-stream container": "mpeg" in container,
-              "video codec": video.get("codec_name") == "mpeg2video",
-              "video size": (video.get("width"), video.get("height")) == (720, 576),
-              "frame rate": video.get("avg_frame_rate") == "25/1",
-              "display aspect ratio mapping": video.get("sample_aspect_ratio") == expected_sar,
-              "audio codec": audio.get("codec_name") == "mp2",
-              "audio sample rate": audio.get("sample_rate") == "48000",
-              "stereo audio": audio.get("channels") == 2,
-          }
-          for label, okay in checks.items():
-              print(f"{'OK' if okay else 'FAIL'}: {label}")
-          failed = [label for label, okay in checks.items() if not okay]
-          if failed:
-              raise SystemExit("Output validation failed: " + ", ".join(failed))
-          print("Output stream validation passed")
+          python3 - <<'PY'
+          import json, os, sys
+          path = os.path.join(os.environ['DIAG_DIR'], 'output-probe.json')
+          data = json.load(open(path, encoding='utf-8'))
+          streams = data.get('streams', [])
+          video = next((s for s in streams if s.get('codec_type') == 'video'), None)
+          audio = next((s for s in streams if s.get('codec_type') == 'audio'), None)
+          if not video or video.get('codec_name') != 'mpeg2video' or video.get('width') != 720 or video.get('height') != 576:
+              raise SystemExit('Output validation failed: expected 720x576 MPEG-2 video.')
+          if audio and audio.get('codec_name') != 'mp2':
+              raise SystemExit('Output validation failed: audio codec is not MP2.')
+          print('ffprobe validation passed: 720x576 MPEG-2 video' + (', MP2 audio.' if audio else ', no audio stream.'))
           PY
 
-          echo "Running full decode test..."
-          ffmpeg -hide_banner -v error -xerror -i "$OUTPUT_FILE" -f null - \
-            2> "$DIAG_DIR/full-decode-test.log"
+          ffmpeg -hide_banner -v error -xerror -i "$OUT" -map 0:v:0 -map 0:a:0? -f null -
+          {
+            echo "Output: $OUT"
+            echo "Aspect ratio: $ASPECT_RATIO"
+            echo "Video: MPEG-2, 720x576, 25 fps, yuv420p"
+            echo "Audio: MP2, 48 kHz, stereo (when source audio exists)"
+            echo "Container: MPEG Program Stream (VOB muxer; .mpg extension)"
+            echo "Full decode test: PASS"
+          } | tee "$OUTPUT_DIR/conversion-report.txt"
+          echo "output_path=$OUT" >> "$GITHUB_OUTPUT"
 
-          printf 'Output file: %s\nAspect ratio: %s\nContainer: MPEG-2 Program Stream (VOB muxer, .mpg extension)\nVideo: MPEG-2, 720x576, 25 fps, yuv420p\nAudio: MP2, 48 kHz, stereo\n' \
-            "$OUTPUT_FILE" "$ASPECT_RATIO" > "$OUTPUT_DIR/conversion-report.txt"
-
-          echo "output_file=$OUTPUT_FILE" >> "$GITHUB_OUTPUT"
-          echo "Conversion and full decode test succeeded."
-
-      - name: Upload converted MPG
-        if: always()
-        uses: actions/upload-artifact@v4
+      - name: Upload MPG output
+        if: success()
+        uses: actions/upload-artifact@v7
         with:
           name: Hivion-9696X-MPG
           path: |
-            output/*.mpg
-            output/conversion-report.txt
-          if-no-files-found: warn
+            ${{ runner.temp }}/hivion-output/*.mpg
+            ${{ runner.temp }}/hivion-output/conversion-report.txt
+          if-no-files-found: error
           compression-level: 0
           retention-days: 7
 
       - name: Upload diagnostics
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Hivion-9696X-diagnostics
-          path: diagnostics/
-          if-no-files-found: warn
+          path: ${{ runner.temp }}/hivion-diagnostics/
+          if-no-files-found: ignore
           retention-days: 7
+
+      - name: Remove decrypted browser data from the temporary runner
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          rm -rf "$HOME/.config/google-chrome" "$RUNNER_TEMP/youtube-session-artifact" "$RUNNER_TEMP/hivion-venv"
+          rm -rf "$WORK_DIR"
+          true
