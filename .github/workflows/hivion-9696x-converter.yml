@@ -604,6 +604,7 @@ jobs:
 
         setsid google-chrome-stable \
           --user-data-dir="$PROFILE_DIR" \
+          --profile-directory=Default \
           --password-store=basic \
           --no-first-run \
           --no-default-browser-check \
@@ -732,47 +733,74 @@ jobs:
         from pathlib import Path
         from yt_dlp.cookies import extract_cookies_from_browser
 
-        profile = os.environ['PROFILE_DIR']
+        profile_root = Path(os.environ['PROFILE_DIR']).expanduser().resolve()
+        profile = profile_root / 'Default'
         output = Path(os.environ['RUNNER_TEMP']) / 'youtube-cookies.txt'
-        jar = extract_cookies_from_browser('chrome', profile, keyring='BASICTEXT')
+
+        if not profile.is_dir():
+            raise SystemExit(f'Chrome Default profile directory does not exist: {profile}')
+
+        cookie_databases = [path for path in profile.rglob('Cookies') if path.is_file()]
+        if not cookie_databases:
+            raise SystemExit('No Chrome Cookies database was found inside the Default profile.')
+        newest_database = max(cookie_databases, key=lambda path: path.stat().st_mtime)
+        print(f'Chrome profile selected: {profile}')
+        print(f'Cookie database files inside Default profile: {len(cookie_databases)}')
+        print(f'Most recently updated cookie database: {newest_database.relative_to(profile)}')
+
+        # Pass the exact Default profile directory. Passing the whole user-data directory
+        # lets yt-dlp search other profiles (for example System Profile) as well.
+        jar = extract_cookies_from_browser('chrome', str(profile), keyring='BASICTEXT')
         cookies = list(jar)
         if not cookies:
-            raise SystemExit('No cookies could be decrypted from the Chrome profile.')
+            raise SystemExit('No cookies could be decrypted from the Chrome Default profile.')
 
         auth_names = {
-            'SAPISID', 'APISID', 'SID', 'HSID',
+            'SAPISID', 'APISID', 'SID', 'HSID', 'SSID', 'LSID',
             '__Secure-1PSID', '__Secure-3PSID',
             '__Secure-1PSIDTS', '__Secure-3PSIDTS',
             '__Secure-1PAPISID', '__Secure-3PAPISID',
             '__Secure-1PSIDCC', '__Secure-3PSIDCC',
+            '__Host-1PLSID', '__Host-3PLSID',
         }
         auth_domains = ('google.com', 'youtube.com')
 
         def belongs_to_auth_domain(domain):
-            normalized = domain.lstrip('.').lower()
+            normalized = (domain or '').lstrip('.').lower()
             return any(
                 normalized == allowed or normalized.endswith('.' + allowed)
                 for allowed in auth_domains
             )
 
+        relevant_cookies = [cookie for cookie in cookies if belongs_to_auth_domain(cookie.domain)]
         now = time.time()
-        has_google_session = any(
-            cookie.name in auth_names
-            and belongs_to_auth_domain(cookie.domain)
-            and (cookie.expires is None or cookie.expires == 0 or cookie.expires > now)
-            for cookie in cookies
-        )
-        if not has_google_session:
+        auth_candidates = [cookie for cookie in relevant_cookies if cookie.name in auth_names]
+        active_auth_candidates = [
+            cookie for cookie in auth_candidates
+            if cookie.expires is None or cookie.expires == 0 or cookie.expires > now
+        ]
+
+        print(f'Cookies decrypted from Default profile: {len(cookies)}')
+        print(f'Google/YouTube-domain cookies: {len(relevant_cookies)}')
+        print(f'Recognized authentication-cookie names: {len(auth_candidates)}')
+        print(f'Unexpired recognized authentication cookies: {len(active_auth_candidates)}')
+
+        if not active_auth_candidates:
+            print('Safe cookie diagnostics (names and domains only; values are never printed):')
+            for cookie in sorted(relevant_cookies, key=lambda item: (item.domain, item.name))[:60]:
+                expiry_state = 'session' if not cookie.expires else ('active' if cookie.expires > now else 'expired')
+                print(f' - {cookie.name} | {cookie.domain} | {expiry_state}')
             raise SystemExit(
-                'Chrome cookies were readable, but no active Google/YouTube sign-in cookie was found. '
-                'Sign in fully, confirm the account avatar, then press Finish.'
+                'The Default Chrome profile contains readable cookies, but no active Google/YouTube '
+                'authentication cookie was found. Confirm the YouTube account is fully signed in '
+                'in this Chrome profile before pressing Finish.'
             )
 
         jar.save(str(output), ignore_discard=True, ignore_expires=True)
         if not output.is_file() or output.stat().st_size < 128:
             raise SystemExit('The exported Netscape cookie jar is empty or unexpectedly small.')
 
-        print(f'PASS: yt-dlp decrypted {len(cookies)} cookies and exported the authenticated cookie jar. Values were not printed.')
+        print(f'PASS: yt-dlp exported {len(cookies)} cookies from the selected Default profile. Cookie values were not printed.')
         PY
 
                   chmod 600 "$RUNNER_TEMP/youtube-cookies.txt"
