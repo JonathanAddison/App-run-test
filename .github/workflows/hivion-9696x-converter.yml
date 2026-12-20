@@ -51,8 +51,8 @@ jobs:
       LOGIN_TIMEOUT_MINUTES: ${{ inputs.login_timeout }}
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       WORK_DIR: ${{ github.workspace }}/.hivion-work
-      OUTPUT_DIR: ${{ github.workspace }}/.hivion-output
-      DIAG_DIR: ${{ github.workspace }}/.hivion-diagnostics
+      OUTPUT_DIR: ${{ github.workspace }}/hivion-output
+      DIAG_DIR: ${{ github.workspace }}/hivion-diagnostics
     steps:
     - name: Validate inputs and browser access secret
       shell: bash
@@ -1086,8 +1086,8 @@ jobs:
       with:
         name: Hivion-9696X-MPG
         path: |
-          ${{ github.workspace }}/.hivion-output/*.mpg
-          ${{ github.workspace }}/.hivion-output/conversion-report.txt
+          ${{ github.workspace }}/hivion-output/*.mpg
+          ${{ github.workspace }}/hivion-output/conversion-report.txt
         if-no-files-found: error
         compression-level: '0'
         retention-days: '7'
@@ -1096,7 +1096,7 @@ jobs:
       uses: actions/upload-artifact@v7
       with:
         name: Hivion-9696X-diagnostics
-        path: ${{ github.workspace }}/.hivion-diagnostics/
+        path: ${{ github.workspace }}/hivion-diagnostics/
         if-no-files-found: ignore
         retention-days: '7'
     - name: Remove temporary browser data, cookies and source media
@@ -1107,7 +1107,7 @@ jobs:
         rm -rf "$HOME/.config/google-chrome" \
           "$RUNNER_TEMP/hivion-venv" \
           "$RUNNER_TEMP/yt-dlp-cache" \
-          "$WORK_DIR"
+          "$WORK_DIR" "$OUTPUT_DIR" "$DIAG_DIR"
         rm -f "$RUNNER_TEMP/youtube-cookies.txt" \
           "$RUNNER_TEMP/google-linux-signing-key.pub" \
           "$RUNNER_TEMP/session-control.py" \
