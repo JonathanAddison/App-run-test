@@ -31,9 +31,9 @@ jobs:
       VIDEO_URL: ${{ inputs.youtube_url }}
       MAX_HEIGHT: ${{ inputs.max_height }}
       PYTHONUNBUFFERED: "1"
-      WORK_DIR: ${{ runner.temp }}/hivion-work
-      OUTPUT_DIR: ${{ runner.temp }}/hivion-output
-      DIAG_DIR: ${{ runner.temp }}/hivion-diagnostics
+      WORK_DIR: .hivion-work
+      OUTPUT_DIR: output
+      DIAG_DIR: diagnostics
 
     steps:
       - name: Initialize workspace
@@ -507,7 +507,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: Hivion-9696X-MPG
-          path: ${{ runner.temp }}/hivion-output/*
+          path: output/*
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
@@ -517,7 +517,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: Hivion-9696X-Diagnostics
-          path: ${{ runner.temp }}/hivion-diagnostics/
+          path: diagnostics/
           if-no-files-found: warn
           retention-days: 7
           compression-level: 6
