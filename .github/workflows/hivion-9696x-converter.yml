@@ -1,523 +1,621 @@
-name: Hivion 9696X - YouTube to MPG
+name: Hivion 9696X YouTube Converter
 
 on:
   workflow_dispatch:
     inputs:
-      youtube_url:
-        description: YouTube video URL (one video, not a playlist)
+      video_url:
+        description: YouTube video URL
         required: true
         type: string
       max_height:
-        description: Maximum source download resolution
+        description: Maximum source resolution
         required: true
         type: choice
         options:
-          - "480"
-          - "720"
-          - "1080"
-          - "1440"
-        default: "1080"
+          - '480'
+          - '720'
+          - '1080'
+        default: '1080'
+      aspect_ratio:
+        description: Output display aspect ratio
+        required: true
+        type: choice
+        options:
+          - '16:9'
+          - '4:3'
+        default: '16:9'
 
 permissions:
   contents: read
 
+concurrency:
+  group: hivion-converter-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   convert:
-    name: Download, transcode and verify MPG
+    name: Download and convert for Hivion 9696X
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 360
 
     env:
-      VIDEO_URL: ${{ inputs.youtube_url }}
+      VIDEO_URL: ${{ inputs.video_url }}
       MAX_HEIGHT: ${{ inputs.max_height }}
-      PYTHONUNBUFFERED: "1"
+      ASPECT_RATIO: ${{ inputs.aspect_ratio }}
       WORK_DIR: .hivion-work
-      OUTPUT_DIR: output
       DIAG_DIR: diagnostics
+      OUTPUT_DIR: output
 
     steps:
-      - name: Initialize workspace
+      - name: Prepare runner and install FFmpeg
         shell: bash
         run: |
           set -Eeuo pipefail
-          mkdir -p "$WORK_DIR/adaptive" "$WORK_DIR/progressive" \
-                   "$OUTPUT_DIR" "$DIAG_DIR"
-          rm -f "$WORK_DIR"/source-path.txt
-          echo "Workflow started: $(date -u --iso-8601=seconds)" \
-            | tee "$DIAG_DIR/run-start.txt"
+          mkdir -p "$WORK_DIR" "$DIAG_DIR" "$OUTPUT_DIR"
 
-      - name: Install FFmpeg and system tools
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg jq
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+
+          python3 --version
           ffmpeg -version | head -n 2
           ffprobe -version | head -n 1
 
-          # Avoid grep -q in a pipe under pipefail: early pipe closure can
-          # make FFmpeg exit with SIGPIPE (141) and fail the whole step.
-          ffmpeg -hide_banner -encoders > "$DIAG_DIR/ffmpeg-encoders.txt" 2>&1
-          ffmpeg -hide_banner -muxers  > "$DIAG_DIR/ffmpeg-muxers.txt" 2>&1
-          ffmpeg -hide_banner -filters > "$DIAG_DIR/ffmpeg-filters.txt" 2>&1
-
-          grep -q 'mpeg2video' "$DIAG_DIR/ffmpeg-encoders.txt"
-          grep -qE '[[:space:]]vob[[:space:]]' "$DIAG_DIR/ffmpeg-muxers.txt"
-          grep -q 'zscale' "$DIAG_DIR/ffmpeg-filters.txt" || true
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-
-      - name: Set up Deno for YouTube JavaScript challenges
-        uses: denoland/setup-deno@v2
-        with:
-          deno-version: "v2.x"
-
-      - name: Install current yt-dlp with its default dependencies
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          python -m pip install --upgrade pip
-          python -m pip install --upgrade "yt-dlp[default]"
-          yt-dlp --version | tee "$DIAG_DIR/yt-dlp-version.txt"
-          deno --version | tee "$DIAG_DIR/deno-version.txt"
-          ffmpeg -version | head -n 1 | tee "$DIAG_DIR/ffmpeg-version.txt"
-
-      - name: Validate YouTube URL and inputs
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          python - <<'PY'
-          import os
-          from urllib.parse import urlsplit
-
-          url = os.environ["VIDEO_URL"].strip()
-          height = os.environ["MAX_HEIGHT"]
-          if height not in {"480", "720", "1080", "1440"}:
-              raise SystemExit("Invalid max_height selection")
-
-          p = urlsplit(url)
-          host = (p.hostname or "").lower().rstrip(".")
-          allowed = (
-              host == "youtube.com"
-              or host.endswith(".youtube.com")
-              or host == "youtu.be"
-          )
-          if p.scheme != "https" or not allowed or not p.path.strip("/"):
-              raise SystemExit("Enter a valid HTTPS YouTube video URL")
-          if p.username or p.password:
-              raise SystemExit("Credentials in URLs are not accepted")
-
-          print(f"URL accepted; source quality cap: {height}p")
-          PY
-
-      - name: Download best adaptive YouTube streams (with retries)
+      - name: Download through public Piped and Invidious proxy APIs
         id: download
         shell: bash
         run: |
           set -Eeuo pipefail
 
-          COMMON_ARGS=(
-            --ignore-config
-            --no-playlist
-            --no-mtime
-            --no-overwrites
-            --retries 12
-            --fragment-retries 12
-            --extractor-retries 8
-            --file-access-retries 5
-            --abort-on-unavailable-fragments
-            --retry-sleep "http:exp=1:16"
-            --retry-sleep "fragment:exp=1:16"
-            --retry-sleep "extractor:linear=2:10"
-            --retry-sleep "file_access:linear=1:5"
-            --socket-timeout 30
-            --concurrent-fragments 4
-            --buffer-size 16K
-            --resize-buffer
-            --newline
-            --progress-delta 2
-            --write-info-json
-            --merge-output-format mkv
-          )
-
-          ADAPTIVE_FORMAT="bv*[height<=${MAX_HEIGHT}]+ba/b[height<=${MAX_HEIGHT}]"
-          ADAPTIVE_PATH="$WORK_DIR/adaptive/source-path.txt"
-
-          echo "Trying best video+audio streams up to ${MAX_HEIGHT}p..."
-          if yt-dlp "${COMMON_ARGS[@]}" \
-              --format "$ADAPTIVE_FORMAT" \
-              --format-sort "+hdr,res,fps" \
-              --output "$WORK_DIR/adaptive/%(id)s.%(ext)s" \
-              --print-to-file "after_move:filepath" "$ADAPTIVE_PATH" \
-              "$VIDEO_URL" 2>&1 | tee "$DIAG_DIR/download-adaptive.log"; then
-            echo "Download mode: adaptive" | tee "$DIAG_DIR/download-mode.txt"
-            echo "PATH_FILE=$ADAPTIVE_PATH" >> "$GITHUB_ENV"
-          else
-            echo "Adaptive download failed; trying a single-file progressive format." \
-              | tee "$DIAG_DIR/download-fallback-notice.txt"
-
-            PROGRESSIVE_PATH="$WORK_DIR/progressive/source-path.txt"
-            PROGRESSIVE_FORMAT="b[height<=${MAX_HEIGHT}]"
-
-            yt-dlp "${COMMON_ARGS[@]}" \
-              --format "$PROGRESSIVE_FORMAT" \
-              --output "$WORK_DIR/progressive/%(id)s.%(ext)s" \
-              --print-to-file "after_move:filepath" "$PROGRESSIVE_PATH" \
-              "$VIDEO_URL" 2>&1 | tee "$DIAG_DIR/download-progressive.log"
-
-            echo "Download mode: progressive fallback" \
-              | tee "$DIAG_DIR/download-mode.txt"
-            echo "PATH_FILE=$PROGRESSIVE_PATH" >> "$GITHUB_ENV"
-          fi
-
-      - name: Locate and inspect downloaded source
-        id: source
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          test -s "$PATH_FILE"
-          SOURCE_FILE="$(tail -n 1 "$PATH_FILE" | tr -d '\r')"
-          test -n "$SOURCE_FILE"
-          test -s "$SOURCE_FILE"
-
-          case "$SOURCE_FILE" in
-            "$WORK_DIR"/*) ;;
-            *) echo "Downloaded file is outside the workspace"; exit 1 ;;
-          esac
-
-          echo "SOURCE_FILE=$SOURCE_FILE" >> "$GITHUB_ENV"
-          ffprobe -v error -show_format -show_streams \
-            -of json "$SOURCE_FILE" > "$DIAG_DIR/source-probe.json"
-
-          jq '{format: .format.format_name,
-               duration: .format.duration,
-               size: .format.size,
-               streams: [.streams[] | {
-                 codec_type, codec_name, width, height,
-                 sample_aspect_ratio, display_aspect_ratio,
-                 avg_frame_rate, color_primaries, color_transfer,
-                 color_space, sample_rate, channels
-               }]}' "$DIAG_DIR/source-probe.json" \
-            > "$DIAG_DIR/source-summary.json"
-
-          cat "$DIAG_DIR/source-summary.json"
-
-      - name: Calculate PAL geometry and color conversion
-        id: profile
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          python - "$DIAG_DIR/source-probe.json" "$GITHUB_OUTPUT" <<'PY'
+          cat > "$RUNNER_TEMP/hivion_downloader.py" <<'PY'
           import json
-          import sys
-          from fractions import Fraction
-
-          source_json, output_file = sys.argv[1:]
-          with open(source_json, encoding="utf-8") as f:
-              data = json.load(f)
-
-          streams = data.get("streams", [])
-          video = next((s for s in streams if s.get("codec_type") == "video"), None)
-          audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
-          if video is None:
-              raise SystemExit("Downloaded file has no video stream")
-          if audio is None:
-              raise SystemExit("Downloaded file has no audio stream; expected a normal video with sound")
-
-          def ratio(value):
-              if not value or value in {"N/A", "0:1", "0/1"}:
-                  return None
-              try:
-                  return Fraction(value.replace(":", "/"))
-              except (ValueError, ZeroDivisionError):
-                  return None
-
-          width = int(video.get("width") or 0)
-          height = int(video.get("height") or 0)
-          if width < 2 or height < 2:
-              raise SystemExit("Invalid source video dimensions")
-
-          dar = ratio(video.get("display_aspect_ratio"))
-          if dar is None:
-              sar = ratio(video.get("sample_aspect_ratio")) or Fraction(1, 1)
-              dar = Fraction(width, height) * sar
-
-          rotation = 0.0
-          for side in video.get("side_data_list", []):
-              try:
-                  rotation = float(side.get("rotation", 0))
-              except (TypeError, ValueError):
-                  pass
-          if round(rotation) % 180 in (90, -90):
-              dar = 1 / dar
-
-          if dar <= 0 or dar > 10:
-              raise SystemExit(f"Unreasonable source display aspect ratio: {dar}")
-
-          # Use a standard PAL display shape. Wide sources get 16:9;
-          # 4:3, square and portrait sources get 4:3 with black bars as needed.
-          target_dar = Fraction(16, 9) if dar >= Fraction(3, 2) else Fraction(4, 3)
-          frame_ratio = Fraction(720, 576)
-          output_sar = target_dar / frame_ratio
-          active_ratio = dar / output_sar
-
-          def even_floor(value):
-              n = int(value)
-              n -= n % 2
-              return max(2, n)
-
-          if active_ratio >= frame_ratio:
-              active_w = 720
-              active_h = even_floor(Fraction(720, 1) / active_ratio)
-          else:
-              active_h = 576
-              active_w = even_floor(Fraction(576, 1) * active_ratio)
-
-          sar_text = f"{output_sar.numerator}/{output_sar.denominator}"
-          scale_pad = (
-              f"scale={active_w}:{active_h}:flags=lanczos:"
-              f"in_color_matrix=auto:out_color_matrix=bt601:"
-              f"in_range=auto:out_range=tv,"
-              "pad=720:576:(ow-iw)/2:(oh-ih)/2:black,"
-              f"setsar={sar_text},format=yuv420p"
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+          from urllib.error import HTTPError, URLError
+          from urllib.parse import parse_qs, urljoin, urlsplit
+          from urllib.request import Request, urlopen
+          
+          USER_AGENT = (
+              "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
           )
-
-          transfer = (video.get("color_transfer") or "").lower()
-          hdr = transfer in {"smpte2084", "arib-std-b67"}
-          if hdr:
-              # Fail early rather than silently producing washed-out HDR output.
-              import subprocess
-              filters = subprocess.run(
-                  ["ffmpeg", "-hide_banner", "-filters"],
-                  check=True, capture_output=True, text=True
-              ).stdout
-              if "zscale" not in filters:
-                  raise SystemExit("HDR source detected but FFmpeg lacks the zscale filter")
-              # Convert PQ/HLG HDR to BT.709 SDR before MPEG-2 encoding.
-              vf = (
-                  "zscale=transfer=linear:npl=100,format=gbrpf32le,"
-                  "tonemap=tonemap=hable:desat=0,"
-                  "zscale=primaries=bt470bg:transfer=bt709:matrix=bt470bg:range=limited,"
-                  f"scale={active_w}:{active_h}:flags=lanczos,"
-                  "pad=720:576:(ow-iw)/2:(oh-ih)/2:black,"
-                  f"setsar={sar_text},format=yuv420p"
+          PIPED_LIST = (
+              "https://raw.githubusercontent.com/TeamPiped/documentation/main/"
+              "content/docs/public-instances/index.md"
+          )
+          INVIDIOUS_LIST = "https://raw.githubusercontent.com/iv-org/documentation/master/docs/instances.md"
+          PIPED_FALLBACKS = [
+              "https://pipedapi.kavin.rocks", "https://pipedapi.leptons.xyz",
+              "https://pipedapi.nosebs.ru", "https://pipedapi-libre.kavin.rocks",
+              "https://piped-api.privacy.com.de", "https://pipedapi.adminforge.de",
+              "https://api.piped.yt", "https://pipedapi.drgns.space",
+              "https://pipedapi.owo.si", "https://pipedapi.ducks.party",
+              "https://piped-api.codespace.cz", "https://pipedapi.reallyaweso.me",
+              "https://api.piped.private.coffee", "https://pipedapi.darkness.services",
+              "https://pipedapi.orangenet.cc",
+          ]
+          INVIDIOUS_FALLBACKS = [
+              "https://inv.nadeko.net", "https://invidious.nerdvpn.de",
+              "https://yt.chocolatemoo53.com", "https://invidious.tiekoetter.com",
+              "https://invidious.f5.si", "https://inv.zoomerville.com",
+          ]
+          MAX_JSON_BYTES = 12 * 1024 * 1024
+          MAX_STREAM_BYTES = 8 * 1024 * 1024 * 1024
+          
+          
+          def log(message):
+              print(message, flush=True)
+          
+          
+          def make_request(url, timeout=20, referer=None, accept="*/*"):
+              headers = {
+                  "User-Agent": USER_AGENT,
+                  "Accept": accept,
+                  "Accept-Language": "en-US,en;q=0.8",
+                  "Accept-Encoding": "identity",
+              }
+              if referer:
+                  headers["Referer"] = referer
+              return Request(url, headers=headers)
+          
+          
+          def fetch_text(url, limit=2 * 1024 * 1024):
+              try:
+                  with urlopen(make_request(url, timeout=15), timeout=15) as response:
+                      body = response.read(limit + 1)
+                  if len(body) > limit:
+                      return ""
+                  return body.decode("utf-8", errors="replace")
+              except Exception:
+                  return ""
+          
+          
+          def fetch_json(url, referer=None):
+              with urlopen(
+                  make_request(url, timeout=25, referer=referer, accept="application/json"),
+                  timeout=25,
+              ) as response:
+                  body = response.read(MAX_JSON_BYTES + 1)
+              if len(body) > MAX_JSON_BYTES:
+                  raise ValueError("API JSON response is too large")
+              data = json.loads(body.decode("utf-8"))
+              if not isinstance(data, dict):
+                  raise ValueError("API response was not a JSON object")
+              return data
+          
+          
+          def extract_video_id(value):
+              parsed = urlsplit(value.strip())
+              host = (parsed.hostname or "").lower().rstrip(".")
+              allowed = host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com")
+              if parsed.scheme != "https" or not allowed or parsed.username or parsed.password:
+                  raise ValueError("Enter a normal HTTPS YouTube video URL")
+              video_id = ""
+              if host == "youtu.be":
+                  video_id = parsed.path.strip("/").split("/", 1)[0]
+              elif parsed.path == "/watch":
+                  video_id = parse_qs(parsed.query).get("v", [""])[0]
+              else:
+                  match = re.match(r"^/(?:shorts|embed|live|v)/([A-Za-z0-9_-]{11})(?:/|$)", parsed.path)
+                  if match:
+                      video_id = match.group(1)
+              if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id or ""):
+                  raise ValueError("Could not extract an 11-character YouTube video ID")
+              return video_id
+          
+          
+          def clean_base(value):
+              if not isinstance(value, str):
+                  return None
+              value = value.strip().rstrip("/`]) ,")
+              try:
+                  parsed = urlsplit(value)
+              except Exception:
+                  return None
+              if (
+                  parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+                  or parsed.query or parsed.fragment or parsed.path not in ("", "/")
+              ):
+                  return None
+              return f"https://{parsed.netloc}"
+          
+          
+          def unique_bases(candidates, limit):
+              result, seen = [], set()
+              for candidate in candidates:
+                  base = clean_base(candidate)
+                  if base and base not in seen:
+                      seen.add(base)
+                      result.append(base)
+                  if len(result) >= limit:
+                      break
+              return result
+          
+          
+          def piped_instances():
+              candidates = []
+              for line in fetch_text(PIPED_LIST).splitlines():
+                  if "|" not in line:
+                      continue
+                  for field in line.split("|"):
+                      match = re.search(r"https://[A-Za-z0-9.-]+", field)
+                      if match:
+                          host = (urlsplit(match.group(0)).hostname or "").lower()
+                          if "piped" in host:
+                              candidates.append(match.group(0))
+              candidates.extend(PIPED_FALLBACKS)
+              return unique_bases(candidates, 30)
+          
+          
+          def invidious_instances():
+              candidates = []
+              for line in fetch_text(INVIDIOUS_LIST).splitlines():
+                  if not line.lstrip().startswith(("* [", "- [")):
+                      continue
+                  match = re.search(r"\]\((https://[^)]+)\)", line)
+                  if match:
+                      candidates.append(match.group(1))
+              candidates.extend(INVIDIOUS_FALLBACKS)
+              return unique_bases(candidates, 12)
+          
+          
+          def as_int(value):
+              try:
+                  return int(value)
+              except (TypeError, ValueError):
+                  return 0
+          
+          
+          def height_of(item):
+              height = as_int(item.get("height"))
+              if height > 0:
+                  return height
+              label = str(item.get("quality") or item.get("qualityLabel") or "")
+              match = re.search(r"(\d{3,4})\s*p", label, re.IGNORECASE)
+              if match:
+                  return int(match.group(1))
+              resolution = str(item.get("resolution") or "")
+              match = re.search(r"\d{2,5}\s*[x×]\s*(\d{2,5})", resolution)
+              return int(match.group(1)) if match else 0
+          
+          
+          def checked_stream_url(raw_url, base):
+              if not isinstance(raw_url, str) or not raw_url:
+                  return None
+              url = urljoin(base.rstrip("/") + "/", raw_url)
+              parsed = urlsplit(url)
+              expected_host = (urlsplit(base).hostname or "").lower()
+              if parsed.scheme != "https" or (parsed.hostname or "").lower() != expected_host:
+                  return None
+              return url
+          
+          
+          def pick_piped(data, max_height):
+              proxy = clean_base(data.get("proxyUrl"))
+              if not proxy:
+                  raise ValueError("Piped did not return a valid proxyUrl")
+              video_items = []
+              for item in data.get("videoStreams", []):
+                  if not isinstance(item, dict):
+                      continue
+                  mime = str(item.get("mimeType") or "").lower()
+                  height = height_of(item)
+                  url = checked_stream_url(item.get("url"), proxy)
+                  if mime.startswith("video/mp4") and height and height <= max_height and url:
+                      video_items.append((height, as_int(item.get("bitrate")), item, url))
+              audio_items = []
+              for item in data.get("audioStreams", []):
+                  if not isinstance(item, dict):
+                      continue
+                  mime = str(item.get("mimeType") or "").lower()
+                  url = checked_stream_url(item.get("url"), proxy)
+                  if mime.startswith("audio/mp4") and url:
+                      audio_items.append((as_int(item.get("bitrate")), item, url))
+          
+              video_only = [x for x in video_items if x[2].get("videoOnly") is True]
+              if video_only and audio_items:
+                  video_only.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                  audio_items.sort(key=lambda x: x[0], reverse=True)
+                  return {
+                      "mode": "separate",
+                      "video": video_only[0][3],
+                      "audio": audio_items[0][2],
+                      "height": video_only[0][0],
+                      "proxy_host": (urlsplit(proxy).hostname or "").lower(),
+                  }
+          
+              muxed = [x for x in video_items if x[2].get("videoOnly") is False]
+              if muxed:
+                  muxed.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                  return {
+                      "mode": "single",
+                      "single": muxed[0][3],
+                      "height": muxed[0][0],
+                      "proxy_host": (urlsplit(proxy).hostname or "").lower(),
+                  }
+              raise ValueError("No proxied MP4 stream set within selected resolution")
+          
+          
+          def pick_invidious(data, base, max_height):
+              host = (urlsplit(base).hostname or "").lower()
+              adaptive = data.get("adaptiveFormats", [])
+              videos, audios = [], []
+              for item in adaptive:
+                  if not isinstance(item, dict):
+                      continue
+                  mime = str(item.get("type") or "").lower()
+                  url = checked_stream_url(item.get("url"), base)
+                  if not url:
+                      continue
+                  if mime.startswith("video/mp4"):
+                      height = height_of(item)
+                      if height and height <= max_height:
+                          videos.append((height, as_int(item.get("bitrate")), url))
+                  elif mime.startswith("audio/mp4"):
+                      audios.append((as_int(item.get("bitrate")), url))
+              if videos and audios:
+                  videos.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                  audios.sort(key=lambda x: x[0], reverse=True)
+                  return {
+                      "mode": "separate", "video": videos[0][2], "audio": audios[0][1],
+                      "height": videos[0][0], "proxy_host": host,
+                  }
+          
+              muxed = []
+              for item in data.get("formatStreams", []):
+                  if not isinstance(item, dict):
+                      continue
+                  mime = str(item.get("type") or "").lower()
+                  height = height_of(item)
+                  url = checked_stream_url(item.get("url"), base)
+                  if mime.startswith("video/mp4") and height and height <= max_height and url:
+                      muxed.append((height, as_int(item.get("bitrate")), url))
+              if muxed:
+                  muxed.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                  return {
+                      "mode": "single", "single": muxed[0][2],
+                      "height": muxed[0][0], "proxy_host": host,
+                  }
+              raise ValueError("No local/proxied MP4 stream set within selected resolution")
+          
+          
+          def download_stream(url, referer, expected_host, destination):
+              temp = destination.with_suffix(destination.suffix + ".part")
+              temp.unlink(missing_ok=True)
+              total = 0
+              try:
+                  with urlopen(make_request(url, timeout=60, referer=referer), timeout=60) as response:
+                      final_host = (urlsplit(response.geturl()).hostname or "").lower()
+                      if final_host != expected_host:
+                          raise ValueError("Proxy redirected outside its own host")
+                      content_type = str(response.headers.get("Content-Type") or "").lower()
+                      allowed = ("video/", "audio/", "application/octet-stream", "binary/octet-stream", "application/mp4")
+                      if content_type and not any(content_type.startswith(x) for x in allowed):
+                          raise ValueError("Proxy returned a non-media response")
+                      content_length = as_int(response.headers.get("Content-Length"))
+                      if content_length > MAX_STREAM_BYTES:
+                          raise ValueError("Stream exceeds the 8 GiB limit")
+                      with temp.open("wb") as output:
+                          while True:
+                              block = response.read(1024 * 1024)
+                              if not block:
+                                  break
+                              total += len(block)
+                              if total > MAX_STREAM_BYTES:
+                                  raise ValueError("Stream exceeded the 8 GiB limit")
+                              output.write(block)
+                  if total < 1024:
+                      raise ValueError("Proxy returned an empty or tiny stream")
+                  temp.replace(destination)
+              except Exception:
+                  temp.unlink(missing_ok=True)
+                  raise
+          
+          
+          def probe_source(path):
+              result = subprocess.run(
+                  ["ffprobe", "-v", "error", "-show_entries",
+                   "format=duration,size:stream=codec_type,codec_name,width,height",
+                   "-of", "json", str(path)],
+                  check=True, capture_output=True, text=True, timeout=90,
               )
-              out_primaries = "bt470bg"
-              out_transfer = "bt709"
-          else:
-              vf = scale_pad
-              # Use safe, fixed output tags; source metadata is untrusted.
-              out_primaries = "bt470bg"
-              out_transfer = "bt709"
+              data = json.loads(result.stdout)
+              streams = data.get("streams", [])
+              kinds = {item.get("codec_type") for item in streams}
+              if not {"video", "audio"}.issubset(kinds):
+                  raise ValueError("Downloaded source does not contain both audio and video")
+              duration = float(data.get("format", {}).get("duration") or 0)
+              size = int(data.get("format", {}).get("size") or path.stat().st_size)
+              if duration <= 0 or size < 1024:
+                  raise ValueError("Source is empty or has invalid duration")
+              return {"duration_seconds": duration, "bytes": size, "streams": streams}
+          
+          
+          def prepare_source(plan, referer, destination, work_dir):
+              host = plan["proxy_host"]
+              if plan["mode"] == "single":
+                  download_stream(plan["single"], referer, host, destination)
+              else:
+                  video_file = work_dir / "video_track.mp4"
+                  audio_file = work_dir / "audio_track.m4a"
+                  merged_tmp = destination.with_suffix(".merged.mp4")
+                  for path in (video_file, audio_file, merged_tmp, destination):
+                      path.unlink(missing_ok=True)
+                  download_stream(plan["video"], referer, host, video_file)
+                  download_stream(plan["audio"], referer, host, audio_file)
+                  try:
+                      subprocess.run(
+                          ["ffmpeg", "-hide_banner", "-v", "error", "-y",
+                           "-i", str(video_file), "-i", str(audio_file),
+                           "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+                           "-movflags", "+faststart", str(merged_tmp)],
+                          check=True, capture_output=True, text=True, timeout=180,
+                      )
+                      merged_tmp.replace(destination)
+                  finally:
+                      video_file.unlink(missing_ok=True)
+                      audio_file.unlink(missing_ok=True)
+                      merged_tmp.unlink(missing_ok=True)
+              return probe_source(destination)
+          
+          
+          def main():
+              video_id = extract_video_id(os.environ.get("VIDEO_URL", ""))
+              max_height = int(os.environ.get("MAX_HEIGHT", "1080"))
+              work_dir = Path(os.environ["WORK_DIR"])
+              diag_dir = Path(os.environ["DIAG_DIR"])
+              work_dir.mkdir(parents=True, exist_ok=True)
+              diag_dir.mkdir(parents=True, exist_ok=True)
+              if max_height not in (480, 720, 1080):
+                  raise ValueError("MAX_HEIGHT must be 480, 720 or 1080")
+          
+              destination = work_dir / f"{video_id}_source.mp4"
+              destination.unlink(missing_ok=True)
+              failures = []
+              providers = [("Piped", piped_instances()), ("Invidious", invidious_instances())]
+              log(f"Video ID: {video_id}; maximum source resolution: {max_height}p")
+          
+              for provider, instances in providers:
+                  log(f"Discovered {len(instances)} {provider} public API instances")
+                  for index, base in enumerate(instances, 1):
+                      host = urlsplit(base).hostname or base
+                      try:
+                          if provider == "Piped":
+                              referer = "https://piped.video/"
+                              data = fetch_json(f"{base}/streams/{video_id}", referer=referer)
+                              plan = pick_piped(data, max_height)
+                              title = str(data.get("title") or "")
+                          else:
+                              referer = base + "/"
+                              data = fetch_json(
+                                  f"{base}/api/v1/videos/{video_id}?local=true&region=US",
+                                  referer=referer,
+                              )
+                              plan = pick_invidious(data, base, max_height)
+                              title = str(data.get("title") or "")
+          
+                          log(f"[{provider} {index}/{len(instances)}] {host}: selected {plan['height']}p ({plan['mode']} stream)")
+                          probe = prepare_source(plan, referer, destination, work_dir)
+                          report = {
+                              "video_id": video_id, "title": title[:300],
+                              "provider": provider, "instance": host,
+                              "stream_mode": plan["mode"], "selected_height": plan["height"],
+                              **probe,
+                          }
+                          (diag_dir / "proxy-download-report.json").write_text(
+                              json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+                          )
+                          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                              output.write(f"source_path={destination}\nvideo_id={video_id}\n")
+                          log(f"SUCCESS: source ready ({probe['bytes']:,} bytes; {probe['duration_seconds']:.1f} seconds)")
+                          return 0
+                      except Exception as error:
+                          destination.unlink(missing_ok=True)
+                          for stale in (work_dir / "video_track.mp4", work_dir / "audio_track.m4a", work_dir / "source.merged.mp4"):
+                              stale.unlink(missing_ok=True)
+                          code = getattr(error, "code", None)
+                          category = f"HTTP_{code}" if code else type(error).__name__
+                          failures.append(f"{provider} {host}: {category}")
+                          log(f"[{provider} {index}/{len(instances)}] {host}: failed ({category})")
+          
+              (diag_dir / "proxy-download-failures.txt").write_text("\n".join(failures) + "\n", encoding="utf-8")
+              log("ERROR: all listed proxy instances failed; see the diagnostics artifact")
+              return 1
+          
+          
+          if __name__ == "__main__":
+              try:
+                  raise SystemExit(main())
+              except KeyboardInterrupt:
+                  log("Interrupted")
+                  raise SystemExit(130)
+              except Exception as exc:
+                  log(f"FATAL: {type(exc).__name__}: {exc}")
+                  raise SystemExit(2)
 
-          values = {
-              "video_filter": vf,
-              "output_sar": sar_text,
-              "output_dar": f"{target_dar.numerator}:{target_dar.denominator}",
-              "source_dar": f"{dar.numerator}/{dar.denominator}",
-              "active_size": f"{active_w}x{active_h}",
-              "hdr_source": str(hdr).lower(),
-              "output_primaries": out_primaries,
-              "output_transfer": out_transfer,
-          }
-          with open(output_file, "a", encoding="utf-8") as f:
-              for key, value in values.items():
-                  f.write(f"{key}={value}\n")
-          print(json.dumps(values, indent=2))
           PY
 
+          python3 "$RUNNER_TEMP/hivion_downloader.py"
 
-      - name: Encode MPEG-2 Program Stream as MPG
+      - name: Convert to PAL MPEG-2 Program Stream for Hivion
+        id: convert
         shell: bash
+        env:
+          SOURCE_PATH: ${{ steps.download.outputs.source_path }}
         run: |
           set -Eeuo pipefail
 
-          OUTPUT_FILE="$OUTPUT_DIR/Hivion_9696X.mpg"
-          echo "Encoding to $OUTPUT_FILE"
-          echo "Display aspect ratio: ${{ steps.profile.outputs.output_dar }}"
-          echo "Active image area: ${{ steps.profile.outputs.active_size }}"
+          if [[ -z "$SOURCE_PATH" || ! -s "$SOURCE_PATH" ]]; then
+            echo "::error::Downloaded source file is missing"
+            exit 1
+          fi
+
+          case "$ASPECT_RATIO" in
+            "16:9") SAR="64/45" ;;
+            "4:3")  SAR="16/15" ;;
+            *) echo "::error::Unsupported aspect ratio"; exit 1 ;;
+          esac
+
+          VIDEO_ID="${{ steps.download.outputs.video_id }}"
+          OUTPUT_FILE="$OUTPUT_DIR/${VIDEO_ID}.mpg"
+          FILTER="scale=720:576:flags=lanczos,setsar=${SAR},fps=25,format=yuv420p"
+
+          echo "Source: $SOURCE_PATH"
+          echo "Output: $OUTPUT_FILE"
+          echo "PAL 720x576 / 25 fps / MPEG-2 video / MP2 stereo / SAR $SAR"
 
           ffmpeg \
             -hide_banner \
-            -nostdin \
             -y \
-            -i "$SOURCE_FILE" \
+            -i "$SOURCE_PATH" \
             -map 0:v:0 \
             -map 0:a:0 \
-            -map_metadata -1 \
-            -map_chapters -1 \
             -sn -dn \
-            -vf "${{ steps.profile.outputs.video_filter }}" \
+            -vf "$FILTER" \
             -c:v mpeg2video \
             -pix_fmt yuv420p \
-            -r 25 \
-            -fps_mode cfr \
-            -b:v 4000k \
-            -maxrate:v 7000k \
-            -bufsize:v 1835008 \
+            -b:v 5000k \
+            -maxrate 8000k \
+            -bufsize 1835k \
             -g 15 \
             -bf 2 \
-            -video_format pal \
             -c:a mp2 \
             -b:a 192k \
             -ar 48000 \
             -ac 2 \
-            -color_range tv \
-            -colorspace bt470bg \
-            -color_primaries "${{ steps.profile.outputs.output_primaries }}" \
-            -color_trc "${{ steps.profile.outputs.output_transfer }}" \
             -f vob \
-            "$OUTPUT_FILE" \
-            2>&1 | tee "$DIAG_DIR/ffmpeg-encode.log"
+            "$OUTPUT_FILE" 2>&1 | tee "$DIAG_DIR/ffmpeg-conversion.log"
 
           test -s "$OUTPUT_FILE"
 
-      - name: Verify container, codecs and PAL parameters
-        env:
-          EXPECTED_DAR: ${{ steps.profile.outputs.output_dar }}
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          OUTPUT_FILE="$OUTPUT_DIR/Hivion_9696X.mpg"
+          ffprobe \
+            -v error \
+            -show_entries format=format_name,duration,size:stream=codec_type,codec_name,width,height,sample_aspect_ratio,avg_frame_rate,sample_rate,channels \
+            -of json \
+            "$OUTPUT_FILE" > "$DIAG_DIR/output-probe.json"
 
-          ffprobe -v error -show_format -show_streams \
-            -of json "$OUTPUT_FILE" > "$DIAG_DIR/output-probe.json"
-
-          python - "$DIAG_DIR/output-probe.json" "$OUTPUT_DIR" <<'PY'
+          python3 - "$DIAG_DIR/output-probe.json" <<'PY'
           import json
           import os
           import sys
+          from pathlib import Path
 
-          probe_path, output_dir = sys.argv[1:]
-          expected_dar = os.environ["EXPECTED_DAR"]
-          with open(probe_path, encoding="utf-8") as f:
-              data = json.load(f)
-
-          fmt = data.get("format", {})
-          names = set((fmt.get("format_name") or "").split(","))
+          data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
           streams = data.get("streams", [])
           video = next((s for s in streams if s.get("codec_type") == "video"), None)
           audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
-
-          errors = []
-          if "mpeg" not in names:
-              errors.append(f"Unexpected container: {fmt.get('format_name')}")
-          if video is None:
-              errors.append("No video stream in output")
-          else:
-              expected = {
-                  "codec_name": "mpeg2video",
-                  "width": 720,
-                  "height": 576,
-                  "pix_fmt": "yuv420p",
-                  "r_frame_rate": "25/1",
-              }
-              for key, value in expected.items():
-                  actual = video.get(key)
-                  if actual != value:
-                      errors.append(f"Video {key}: expected {value}, got {actual}")
-              actual_dar = video.get("display_aspect_ratio")
-              if actual_dar != expected_dar:
-                  errors.append(
-                      f"Video display_aspect_ratio: expected {expected_dar}, got {actual_dar}"
-                  )
-          if audio is None:
-              errors.append("No audio stream in output")
-          else:
-              expected_audio = {
-                  "codec_name": "mp2",
-                  "sample_rate": "48000",
-                  "channels": 2,
-              }
-              for key, value in expected_audio.items():
-                  actual = audio.get(key)
-                  if actual != value:
-                      errors.append(f"Audio {key}: expected {value}, got {actual}")
-
-          try:
-              duration = float(fmt.get("duration", 0))
-              size = int(fmt.get("size", 0))
-              if duration <= 0 or size < 1000:
-                  errors.append("Output duration or file size is invalid")
-          except (TypeError, ValueError):
-              errors.append("Output duration or file size is missing")
-
-          if errors:
-              print("\n".join(f"ERROR: {e}" for e in errors), file=sys.stderr)
-              raise SystemExit(1)
-
-          print("Container, MPEG-2 video, PAL raster, MP2 audio and stream parameters passed.")
+          if not video or not audio:
+              raise SystemExit("Output must contain both video and audio")
+          expected_sar = "64:45" if os.environ.get("ASPECT_RATIO") == "16:9" else "16:15"
+          container = str(data.get("format", {}).get("format_name", ""))
+          checks = {
+              "MPEG program-stream container": "mpeg" in container,
+              "video codec": video.get("codec_name") == "mpeg2video",
+              "video size": (video.get("width"), video.get("height")) == (720, 576),
+              "frame rate": video.get("avg_frame_rate") == "25/1",
+              "display aspect ratio mapping": video.get("sample_aspect_ratio") == expected_sar,
+              "audio codec": audio.get("codec_name") == "mp2",
+              "audio sample rate": audio.get("sample_rate") == "48000",
+              "stereo audio": audio.get("channels") == 2,
+          }
+          for label, okay in checks.items():
+              print(f"{'OK' if okay else 'FAIL'}: {label}")
+          failed = [label for label, okay in checks.items() if not okay]
+          if failed:
+              raise SystemExit("Output validation failed: " + ", ".join(failed))
+          print("Output stream validation passed")
           PY
 
-          jq '{format: .format.format_name,
-               duration: .format.duration,
-               size: .format.size,
-               streams: [.streams[] | {
-                 codec_type, codec_name, width, height,
-                 pix_fmt, r_frame_rate, sample_aspect_ratio,
-                 display_aspect_ratio, color_primaries, color_transfer,
-                 color_space, sample_rate, channels
-               }]}' "$DIAG_DIR/output-probe.json" \
-            > "$DIAG_DIR/output-summary.json"
-          cat "$DIAG_DIR/output-summary.json"
+          echo "Running full decode test..."
+          ffmpeg -hide_banner -v error -xerror -i "$OUTPUT_FILE" -f null - \
+            2> "$DIAG_DIR/full-decode-test.log"
 
-      - name: Decode the entire MPG to catch damaged output
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          ffmpeg -hide_banner -nostdin -v error -xerror \
-            -i "$OUTPUT_DIR/Hivion_9696X.mpg" \
-            -map 0:v:0 -map 0:a:0 -f null -
-          echo "Full decode check passed." | tee "$DIAG_DIR/full-decode-test.txt"
+          printf 'Output file: %s\nAspect ratio: %s\nContainer: MPEG-2 Program Stream (VOB muxer, .mpg extension)\nVideo: MPEG-2, 720x576, 25 fps, yuv420p\nAudio: MP2, 48 kHz, stereo\n' \
+            "$OUTPUT_FILE" "$ASPECT_RATIO" > "$OUTPUT_DIR/conversion-report.txt"
 
-      - name: Create checksum and final report
+          echo "output_file=$OUTPUT_FILE" >> "$GITHUB_OUTPUT"
+          echo "Conversion and full decode test succeeded."
+
+      - name: Upload converted MPG
         if: always()
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          if [[ -s "$OUTPUT_DIR/Hivion_9696X.mpg" ]]; then
-            sha256sum "$OUTPUT_DIR/Hivion_9696X.mpg" \
-              > "$OUTPUT_DIR/SHA256SUMS.txt"
-          fi
-
-          {
-            echo "## Hivion 9696X conversion"
-            echo
-            echo "- Hardware reference: S9F2A126"
-            echo "- Firmware noted from device screen: 11.37.2F"
-            echo "- Output extension: .mpg"
-            echo "- Muxer: MPEG-2 Program Stream (VOB muxer)"
-            echo "- Video: MPEG-2, 720x576, 25 fps, YUV420P"
-            echo "- Audio: MP2, 48 kHz, stereo"
-            echo
-            echo "### Files"
-            ls -lh "$OUTPUT_DIR" 2>/dev/null || true
-            echo
-            echo "### Diagnostics"
-            ls -lh "$DIAG_DIR" 2>/dev/null || true
-          } > "$DIAG_DIR/REPORT.md"
-
-          cat "$DIAG_DIR/REPORT.md" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload Hivion MPG artifact
-        if: success()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: Hivion-9696X-MPG
-          path: output/*
-          if-no-files-found: error
-          retention-days: 7
+          path: |
+            output/*.mpg
+            output/conversion-report.txt
+          if-no-files-found: warn
           compression-level: 0
+          retention-days: 7
 
-      - name: Upload diagnostics even when a step fails
+      - name: Upload diagnostics
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
-          name: Hivion-9696X-Diagnostics
+          name: Hivion-9696X-diagnostics
           path: diagnostics/
           if-no-files-found: warn
           retention-days: 7
-          compression-level: 6
