@@ -44,9 +44,9 @@ jobs:
       MAX_HEIGHT: ${{ inputs.max_height }}
       ASPECT_RATIO: ${{ inputs.aspect_ratio }}
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-      WORK_DIR: ${{ runner.temp }}/hivion-work
-      OUTPUT_DIR: ${{ runner.temp }}/hivion-output
-      DIAG_DIR: ${{ runner.temp }}/hivion-diagnostics
+      WORK_DIR: ${{ github.workspace }}/.hivion-work
+      OUTPUT_DIR: ${{ github.workspace }}/.hivion-output
+      DIAG_DIR: ${{ github.workspace }}/.hivion-diagnostics
 
     steps:
       - name: Validate required session secret and branch
@@ -298,8 +298,8 @@ jobs:
         with:
           name: Hivion-9696X-MPG
           path: |
-            ${{ runner.temp }}/hivion-output/*.mpg
-            ${{ runner.temp }}/hivion-output/conversion-report.txt
+            ${{ github.workspace }}/.hivion-output/*.mpg
+            ${{ github.workspace }}/.hivion-output/conversion-report.txt
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
@@ -309,7 +309,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: Hivion-9696X-diagnostics
-          path: ${{ runner.temp }}/hivion-diagnostics/
+          path: ${{ github.workspace }}/.hivion-diagnostics/
           if-no-files-found: ignore
           retention-days: 7
 
