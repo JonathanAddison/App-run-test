@@ -146,12 +146,34 @@ jobs:
       uses: actions/setup-node@v7
       with:
         node-version: '24'
+        package-manager-cache: false
+    - name: Restore apt package archive cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/apt-archives
+        key: hivion-apt-ubuntu2404-v4-${{ hashFiles('.github/workflows/hivion-9696x-converter.yml') }}
+        restore-keys: |
+          hivion-apt-ubuntu2404-v4-
+    - name: Restore Python package download cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/pip-cache
+        key: hivion-pip-py312-v4-${{ hashFiles('.github/workflows/hivion-9696x-converter.yml') }}
+        restore-keys: |
+          hivion-pip-py312-v4-
+    - name: Restore Cloudflare Tunnel binary cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/hivion-tools/cloudflared
+        key: hivion-cloudflared-linux-amd64-v1
     - name: Install desktop, VNC, Nginx, and Python dependencies
       shell: bash
       run: |
         set -Eeuo pipefail
+        mkdir -p "$RUNNER_TEMP/apt-archives/partial" "$RUNNER_TEMP/pip-cache"
+        export PIP_CACHE_DIR="$RUNNER_TEMP/pip-cache"
         sudo apt-get update
-        sudo apt-get install -y --no-install-recommends \
+        sudo apt-get -o Dir::Cache::archives="$RUNNER_TEMP/apt-archives/" install -y --no-install-recommends \
           ca-certificates curl gnupg \
           xvfb x11vnc openbox dbus-x11 \
           novnc nginx python3-venv
@@ -166,7 +188,8 @@ jobs:
           --disable-pip-version-check --quiet --upgrade pip
         "$RUNNER_TEMP/hivion-venv/bin/python" -m pip install \
           --disable-pip-version-check --quiet \
-          websockify "yt-dlp[default]"
+          websockify websocket-client "yt-dlp[default]"
+        "$RUNNER_TEMP/hivion-venv/bin/python" -m pip cache info
     - name: Install Google Chrome Stable
       shell: bash
       run: |
@@ -181,8 +204,9 @@ jobs:
         echo 'deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main' \
           | sudo tee /etc/apt/sources.list.d/google-chrome.list >/dev/null
         sudo apt-get update
-        sudo apt-get install -y --no-install-recommends google-chrome-stable
+        sudo apt-get -o Dir::Cache::archives="$RUNNER_TEMP/apt-archives/" install -y --no-install-recommends google-chrome-stable
         google-chrome-stable --version
+        sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/apt-archives"
     - name: Prepare a portable Chrome cookie profile
       shell: bash
       run: |
@@ -281,11 +305,64 @@ jobs:
         import os
         import secrets
         import time
+        import urllib.request
         from http.cookies import SimpleCookie
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         from pathlib import Path
         from urllib.parse import parse_qs, urlsplit
         from threading import Lock
+
+        AUTH_COOKIE_NAMES = {
+            'SAPISID', 'APISID', 'SID', 'HSID', 'SSID', 'LSID',
+            '__Secure-1PSID', '__Secure-3PSID',
+            '__Secure-1PSIDTS', '__Secure-3PSIDTS',
+            '__Secure-1PAPISID', '__Secure-3PAPISID',
+            '__Secure-1PSIDCC', '__Secure-3PSIDCC',
+            '__Host-1PLSID', '__Host-3PLSID',
+        }
+
+        def inspect_youtube_login():
+            """Check auth-cookie names through loopback-only Chrome DevTools; never expose values."""
+            try:
+                with urllib.request.urlopen('http://127.0.0.1:9222/json/list', timeout=4) as response:
+                    targets = json.loads(response.read().decode('utf-8'))
+                target = next((item for item in targets
+                               if item.get('type') == 'page'
+                               and 'youtube.com' in item.get('url', '').lower()), None)
+                if not target or not target.get('webSocketDebuggerUrl'):
+                    return False, 'برگهٔ YouTube در Chrome پیدا نشد. مرورگر را باز نگه دار و دوباره تلاش کن.'
+
+                import websocket
+                connection = websocket.create_connection(
+                    target['webSocketDebuggerUrl'], timeout=8, origin='http://localhost'
+                )
+                try:
+                    connection.send(json.dumps({'id': 1, 'method': 'Network.getAllCookies'}))
+                    deadline = time.monotonic() + 8
+                    while time.monotonic() < deadline:
+                        message = json.loads(connection.recv())
+                        if message.get('id') != 1:
+                            continue
+                        if 'error' in message:
+                            return False, 'Chrome نتوانست وضعیت ورود را بررسی کند. یک‌بار صفحهٔ YouTube را تازه‌سازی کن.'
+                        now = time.time()
+                        found = []
+                        for cookie in message.get('result', {}).get('cookies', []):
+                            domain = (cookie.get('domain') or '').lstrip('.').lower()
+                            if not any(domain == base or domain.endswith('.' + base)
+                                       for base in ('google.com', 'youtube.com')):
+                                continue
+                            expires = cookie.get('expires', -1)
+                            if cookie.get('name') in AUTH_COOKIE_NAMES and (expires < 0 or expires == 0 or expires > now):
+                                found.append(cookie.get('name'))
+                        if found:
+                            return True, f'نشست حساب شناسایی شد ({len(set(found))} نشانگر احراز هویت).'
+                        return False, 'هنوز ورود حساب Google/YouTube تأیید نشده است. در پنجرهٔ Chrome وارد حساب شو، صفحه را تازه‌سازی کن و دوباره همین دکمه را بزن.'
+                    return False, 'پاسخ Chrome برای بررسی ورود به‌موقع نرسید. دوباره تلاش کن.'
+                finally:
+                    connection.close()
+            except Exception:
+                return False, 'بررسی ورود به Chrome ناموفق بود. پنجره را باز نگه دار، چند ثانیه صبر کن و دوباره تلاش کن.'
 
         ACCESS_PASSWORD = os.environ.get('BROWSER_ACCESS_PASSWORD', '')
         COMPLETE_FILE = Path(os.environ['COMPLETE_FILE'])
@@ -350,7 +427,8 @@ jobs:
         </head>
         <body>
           <header><strong>ورود به YouTube روی مرورگر GitHub Runner</strong><br>
-            ابتدا در پنجرهٔ مرورگر وارد حساب YouTube شو. وقتی تصویر حساب و ورودت را تأیید کردی، دکمهٔ سبز پایین را بزن.
+            در پنجرهٔ Chrome وارد حساب شو. بعد از ورود، صفحهٔ YouTube را یک‌بار تازه‌سازی کن و مطمئن شو تصویر حساب دیده می‌شود؛ سپس دکمهٔ پایین را بزن.
+            دکمه قبل از ادامه، وضعیت ورود را مستقیماً از Chrome بررسی می‌کند؛ اگر ورود کامل نباشد، همین صفحه باز می‌ماند تا دوباره تلاش کنی.
             <br><small>پس از تأیید، مرورگر بسته می‌شود و کوکی‌ها فقط روی همین Runner برای دانلود استفاده می‌شوند؛ هیچ نشست مرورگری به‌صورت Artifact ذخیره نمی‌شود.</small>
           </header>
           <main>
@@ -374,7 +452,7 @@ jobs:
               const button = document.getElementById('finish');
               const status = document.getElementById('status');
               button.disabled = true;
-              button.textContent = 'در حال ثبت پایان ورود...';
+              button.textContent = 'در حال بررسی ورود حساب...';
               try {
                 const response = await fetch('/complete', {
                   method: 'POST',
@@ -382,8 +460,11 @@ jobs:
                   headers: {'Content-Type': 'application/json'},
                   body: '{}'
                 });
-                if (!response.ok) throw new Error('HTTP ' + response.status);
-                status.textContent = 'درخواست ثبت شد. Workflow در حال بررسی نشست و دانلود و تبدیل ویدئو است.';
+                if (!response.ok) {
+                  const detail = await response.text();
+                  throw new Error(detail || ('HTTP ' + response.status));
+                }
+                status.textContent = 'ورود حساب تأیید شد. Workflow در حال بستن مرورگر و شروع دانلود و تبدیل است.';
               } catch (error) {
                 button.disabled = false;
                 button.textContent = 'تلاش دوباره';
@@ -499,6 +580,10 @@ jobs:
                     if fetch_site and fetch_site not in ('same-origin', 'none'):
                         self.send_body(403, 'Cross-site request rejected', 'text/plain; charset=utf-8')
                         return
+                    authenticated, message = inspect_youtube_login()
+                    if not authenticated:
+                        self.send_body(409, message, 'text/plain; charset=utf-8')
+                        return
                     COMPLETE_FILE.write_text('complete\n', encoding='utf-8')
                     self.send_body(200, json.dumps({'ok': True}), 'application/json; charset=utf-8')
                     return
@@ -611,21 +696,31 @@ jobs:
           --disable-dev-shm-usage \
           --disable-background-networking \
           --disable-sync \
+          --remote-debugging-address=127.0.0.1 \
+          --remote-debugging-port=9222 \
+          --remote-allow-origins=http://localhost \
           --new-window https://www.youtube.com/ \
           >"$RUNNER_TEMP/chrome.log" 2>&1 &
         echo $! > "$RUNNER_TEMP/chrome.pid"
 
         echo "COMPLETE_FILE=$COMPLETE_FILE" >> "$GITHUB_ENV"
         echo "Remote Chrome and password-protected browser gateway started."
+        echo "Chrome DevTools verification is bound to 127.0.0.1 only; it is not exposed through the tunnel."
     - name: Create temporary Cloudflare Quick Tunnel
       id: tunnel
       shell: bash
       run: |
         set -Eeuo pipefail
-        curl -fsSL --retry 5 --retry-delay 2 \
-          https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
-          -o "$RUNNER_TEMP/cloudflared"
-        sudo install -m 0755 "$RUNNER_TEMP/cloudflared" /usr/local/bin/cloudflared
+        mkdir -p "$RUNNER_TEMP/hivion-tools"
+        if [[ -s "$RUNNER_TEMP/hivion-tools/cloudflared" ]]; then
+          echo "Using cached Cloudflare Tunnel binary."
+        else
+          curl -fsSL --retry 5 --retry-delay 2 \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+            -o "$RUNNER_TEMP/hivion-tools/cloudflared"
+          chmod 0755 "$RUNNER_TEMP/hivion-tools/cloudflared"
+        fi
+        sudo install -m 0755 "$RUNNER_TEMP/hivion-tools/cloudflared" /usr/local/bin/cloudflared
         cloudflared --version
 
         nohup cloudflared tunnel \
@@ -809,7 +904,8 @@ jobs:
       run: |
         set -Eeuo pipefail
         sudo apt-get update
-        sudo apt-get install -y --no-install-recommends ffmpeg
+        sudo apt-get -o Dir::Cache::archives="$RUNNER_TEMP/apt-archives/" install -y --no-install-recommends ffmpeg
+        sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/apt-archives" "$RUNNER_TEMP/pip-cache"
         mkdir -p "$WORK_DIR/download" "$OUTPUT_DIR" "$DIAG_DIR"
         ffmpeg -version | head -n 1
         ffprobe -version | head -n 1
