@@ -1,624 +1,1117 @@
-name: Hivion 9696X - Download and Convert
-
+name: Hivion 9696X - YouTube Sign-in, Download and Convert
 on:
   workflow_dispatch:
     inputs:
       video_url:
-        description: YouTube video URL to download using the saved browser session
+        description: YouTube video URL to download
         required: true
         type: string
       max_height:
         description: Maximum download height
         required: true
-        default: "1080"
+        default: '1080'
         type: choice
         options:
-          - "360"
-          - "480"
-          - "720"
-          - "1080"
+        - '360'
+        - '480'
+        - '720'
+        - '1080'
       aspect_ratio:
-        description: Output display aspect ratio for the Hivion-compatible PAL MPG
+        description: Output display aspect ratio
         required: true
-        default: "16:9"
+        default: '16:9'
         type: choice
         options:
-          - "16:9"
-          - "4:3"
-
+        - '16:9'
+        - '4:3'
+      login_timeout:
+        description: Minutes available to sign in to YouTube
+        required: true
+        default: '20'
+        type: choice
+        options:
+        - '10'
+        - '15'
+        - '20'
+        - '30'
 permissions:
   contents: read
-  actions: read
-
 concurrency:
-  group: hivion-youtube-converter-${{ github.ref }}
+  group: hivion-youtube-single-${{ github.ref }}
   cancel-in-progress: false
-
 jobs:
   convert:
-    name: Restore encrypted cookies, download, and convert to MPG
+    name: Sign in, download and convert on the same runner
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 240
     env:
       VIDEO_URL: ${{ inputs.video_url }}
       MAX_HEIGHT: ${{ inputs.max_height }}
       ASPECT_RATIO: ${{ inputs.aspect_ratio }}
+      LOGIN_TIMEOUT_MINUTES: ${{ inputs.login_timeout }}
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       WORK_DIR: ${{ github.workspace }}/.hivion-work
       OUTPUT_DIR: ${{ github.workspace }}/.hivion-output
       DIAG_DIR: ${{ github.workspace }}/.hivion-diagnostics
-
     steps:
-      - name: Validate inputs and session secret
-        shell: bash
-        env:
-          YOUTUBE_SESSION_KEY: ${{ secrets.YOUTUBE_SESSION_KEY }}
-        run: |
-          set -Eeuo pipefail
+    - name: Validate inputs and browser access secret
+      shell: bash
+      env:
+        BROWSER_ACCESS_PASSWORD: ${{ secrets.BROWSER_ACCESS_PASSWORD }}
+      run: |-
+        set -Eeuo pipefail
 
-          if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
-            echo "::error::Run this workflow from the repository default branch: $DEFAULT_BRANCH"
+        if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+          echo "::error::Run this workflow from the repository default branch: $DEFAULT_BRANCH"
+          exit 1
+        fi
+
+        case "$LOGIN_TIMEOUT_MINUTES" in
+          10|15|20|30) ;;
+          *) echo "::error::Unsupported login timeout."; exit 2 ;;
+        esac
+
+        case "$MAX_HEIGHT" in
+          360|480|720|1080) ;;
+          *) echo "::error::Unsupported maximum video height."; exit 2 ;;
+        esac
+
+        case "$ASPECT_RATIO" in
+          "16:9"|"4:3") ;;
+          *) echo "::error::Unsupported output aspect ratio."; exit 2 ;;
+        esac
+
+        if [[ -z "${BROWSER_ACCESS_PASSWORD:-}" || ${#BROWSER_ACCESS_PASSWORD} -lt 20 ]]; then
+          echo "::error::Create repository Actions secret BROWSER_ACCESS_PASSWORD with at least 20 characters."
+          exit 1
+        fi
+
+        if [[ -z "${VIDEO_URL:-}" || ${#VIDEO_URL} -gt 2048 ]]; then
+          echo "::error::YouTube URL is empty or too long."
+          exit 2
+        fi
+
+        echo "Inputs validated. No password or cookie values were printed."
+    - name: Validate the YouTube URL
+      id: validate
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        python3 - <<'PY'
+        import os
+        import re
+        import sys
+        from urllib.parse import parse_qs, urlsplit
+
+        raw = os.environ.get('VIDEO_URL', '').strip()
+        if not raw or len(raw) > 2048:
+            raise SystemExit('::error::YouTube URL is empty or too long.')
+
+        try:
+            parsed = urlsplit(raw)
+            host = (parsed.hostname or '').lower().rstrip('.')
+            _ = parsed.port
+        except ValueError:
+            raise SystemExit('::error::Malformed YouTube URL.')
+
+        allowed_hosts = {
+            'youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com',
+            'youtu.be', 'www.youtu.be',
+        }
+        if parsed.scheme not in ('https', 'http') or host not in allowed_hosts:
+            raise SystemExit('::error::Only standard YouTube and youtu.be URLs are accepted.')
+        if parsed.username or parsed.password or parsed.port not in (None, 80, 443):
+            raise SystemExit('::error::The URL must not contain credentials or a non-standard port.')
+
+        video_id = None
+        if host in ('youtu.be', 'www.youtu.be'):
+            parts = [part for part in parsed.path.split('/') if part]
+            video_id = parts[0] if parts else None
+        elif parsed.path == '/watch':
+            values = parse_qs(parsed.query).get('v', [])
+            video_id = values[0] if values else None
+        else:
+            parts = [part for part in parsed.path.split('/') if part]
+            if len(parts) >= 2 and parts[0] in ('shorts', 'live', 'embed', 'v'):
+                video_id = parts[1]
+
+        if not video_id or not re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id):
+            raise SystemExit('::error::The URL does not contain a valid supported 11-character YouTube video ID.')
+
+        with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+            output.write(f'video_id={video_id}\n')
+        print(f'Validated YouTube video ID: {video_id}')
+        PY
+    - name: Set up Node.js 24 for YouTube JavaScript challenges
+      uses: actions/setup-node@v7
+      with:
+        node-version: '24'
+    - name: Install desktop, VNC, Nginx, and Python dependencies
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          ca-certificates curl gnupg \
+          xvfb x11vnc openbox dbus-x11 \
+          novnc nginx python3-venv
+
+        test -f /usr/share/novnc/vnc.html || {
+          echo "::error::The Ubuntu noVNC package did not install /usr/share/novnc/vnc.html"
+          exit 1
+        }
+
+        python3 -m venv "$RUNNER_TEMP/hivion-venv"
+        "$RUNNER_TEMP/hivion-venv/bin/python" -m pip install \
+          --disable-pip-version-check --quiet --upgrade pip
+        "$RUNNER_TEMP/hivion-venv/bin/python" -m pip install \
+          --disable-pip-version-check --quiet \
+          websockify "yt-dlp[default]"
+    - name: Install Google Chrome Stable
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        curl -fsSL --retry 5 --retry-delay 2 \
+          https://dl.google.com/linux/linux_signing_key.pub \
+          -o "$RUNNER_TEMP/google-linux-signing-key.pub"
+        sudo install -d -m 0755 /usr/share/keyrings
+        sudo gpg --dearmor --yes \
+          -o /usr/share/keyrings/google-chrome.gpg \
+          "$RUNNER_TEMP/google-linux-signing-key.pub"
+        echo 'deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main' \
+          | sudo tee /etc/apt/sources.list.d/google-chrome.list >/dev/null
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends google-chrome-stable
+        google-chrome-stable --version
+    - name: Prepare a portable Chrome cookie profile
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        umask 077
+        PROFILE_DIR="$HOME/.config/google-chrome"
+        mkdir -p "$PROFILE_DIR"
+
+        # Chromium's Linux BASIC_TEXT cookie backend must be selected before
+        # Chrome's first launch. yt-dlp validates that it can read this profile.
+        touch "$PROFILE_DIR/Disable Local Encryption"
+        chmod 700 "$HOME/.config" "$PROFILE_DIR"
+        echo "PROFILE_DIR=$PROFILE_DIR" >> "$GITHUB_ENV"
+    - name: Start protected remote Chrome browser
+      shell: bash
+      env:
+        BROWSER_ACCESS_PASSWORD: ${{ secrets.BROWSER_ACCESS_PASSWORD }}
+      run: |
+        set -Eeuo pipefail
+        umask 077
+        ACCESS_PASSWORD_LOCAL="$BROWSER_ACCESS_PASSWORD"
+        unset BROWSER_ACCESS_PASSWORD
+        export DISPLAY=:99
+
+        Xvfb :99 -screen 0 1365x850x24 -ac +extension RANDR -nolisten tcp \
+          >"$RUNNER_TEMP/xvfb.log" 2>&1 &
+        echo $! > "$RUNNER_TEMP/xvfb.pid"
+
+        for i in $(seq 1 30); do
+          if [[ -S /tmp/.X11-unix/X99 ]] && kill -0 "$(cat "$RUNNER_TEMP/xvfb.pid")" 2>/dev/null; then
+            break
+          fi
+          sleep 1
+        done
+        if [[ ! -S /tmp/.X11-unix/X99 ]]; then
+          echo "::error::Xvfb did not create display :99."
+          tail -n 60 "$RUNNER_TEMP/xvfb.log" || true
+          exit 1
+        fi
+
+        openbox --sm-disable >"$RUNNER_TEMP/openbox.log" 2>&1 &
+        echo $! > "$RUNNER_TEMP/openbox.pid"
+
+        x11vnc -display :99 -localhost -forever -shared -nopw -rfbport 5900 \
+          >"$RUNNER_TEMP/x11vnc.log" 2>&1 &
+        echo $! > "$RUNNER_TEMP/x11vnc.pid"
+
+        for i in $(seq 1 30); do
+          if python3 - <<'PY'
+        import socket, sys
+        try:
+            with socket.create_connection(('127.0.0.1', 5900), timeout=1):
+                sys.exit(0)
+        except OSError:
+            sys.exit(1)
+        PY
+          then
+            break
+          fi
+          sleep 1
+        done
+        python3 - <<'PY'
+        import socket
+        with socket.create_connection(('127.0.0.1', 5900), timeout=3):
+            pass
+        PY
+
+        "$RUNNER_TEMP/hivion-venv/bin/websockify" 127.0.0.1:6080 127.0.0.1:5900 \
+          >"$RUNNER_TEMP/websockify.log" 2>&1 &
+        echo $! > "$RUNNER_TEMP/websockify.pid"
+
+        for i in $(seq 1 30); do
+          if python3 - <<'PY'
+        import socket, sys
+        try:
+            with socket.create_connection(('127.0.0.1', 6080), timeout=1):
+                sys.exit(0)
+        except OSError:
+            sys.exit(1)
+        PY
+          then
+            break
+          fi
+          sleep 1
+        done
+        python3 - <<'PY'
+        import socket
+        with socket.create_connection(('127.0.0.1', 6080), timeout=3):
+            pass
+        PY
+
+        COMPLETE_FILE="$RUNNER_TEMP/youtube-login-complete"
+        export COMPLETE_FILE
+        cat > "$RUNNER_TEMP/session-control.py" <<'PY'
+        import json
+        import os
+        import secrets
+        import time
+        from http.cookies import SimpleCookie
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from pathlib import Path
+        from urllib.parse import parse_qs, urlsplit
+        from threading import Lock
+
+        ACCESS_PASSWORD = os.environ.get('BROWSER_ACCESS_PASSWORD', '')
+        COMPLETE_FILE = Path(os.environ['COMPLETE_FILE'])
+        LOGIN_TIMEOUT = int(os.environ.get('LOGIN_TIMEOUT_MINUTES', '20'))
+        COOKIE_NAME = 'hivion_session'
+        SESSION_VALUE = secrets.token_urlsafe(32)
+        SESSION_EXPIRY = 0.0
+        SESSION_LOCK = Lock()
+        SESSION_MAX_AGE = LOGIN_TIMEOUT * 60 + 900
+        FAILED_LOGINS = []
+        FAILED_LOCK = Lock()
+
+        LOGIN_PAGE = '''<!doctype html>
+        <html lang="fa" dir="rtl">
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <meta name="referrer" content="no-referrer">
+          <title>ورود امن به مرورگر YouTube</title>
+          <style>
+            *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;
+            padding:20px;background:#111827;color:#f9fafb;font:16px sans-serif}
+            main{width:min(440px,100%);padding:26px;background:#1f2937;border:1px solid #374151;
+            border-radius:16px}h1{font-size:22px;margin-top:0}p{line-height:1.9;color:#d1d5db}
+            input{width:100%;padding:14px;border:1px solid #64748b;border-radius:9px;
+            background:#0f172a;color:#fff;font-size:16px;margin:12px 0}
+            button{width:100%;padding:14px;border:0;border-radius:9px;background:#15803d;
+            color:#fff;font-size:17px;font-weight:700;cursor:pointer}
+            .error{color:#fca5a5}.hint{font-size:13px;color:#cbd5e1}
+          </style>
+        </head>
+        <body><main>
+          <h1>ورود به مرورگر YouTube</h1>
+          <p>برای بازکردن مرورگر راه‌دور، رمز دسترسی‌ای را وارد کن که در GitHub Repository Secrets با نام <b>BROWSER_ACCESS_PASSWORD</b> ذخیره کرده‌ای.</p>
+          {{ERROR}}
+          <form method="post" action="/login" autocomplete="on">
+            <label for="password">رمز دسترسی</label>
+            <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+            <button type="submit">ورود به مرورگر</button>
+          </form>
+          <p class="hint">این رمز در لاگ Workflow نمایش داده نمی‌شود. صفحه فقط تا پایان همین اجرای Workflow فعال است.</p>
+        </main></body></html>'''
+
+        APP_PAGE = '''<!doctype html>
+        <html lang="fa" dir="rtl">
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <meta name="referrer" content="no-referrer">
+          <title>YouTube session browser</title>
+          <style>
+            *{box-sizing:border-box}body{margin:0;background:#111827;color:#f9fafb;font:16px sans-serif}
+            header{padding:14px 16px;background:#1f2937;line-height:1.9}
+            header strong{color:#93c5fd}main{padding:10px}
+            .viewer{width:100%;height:72vh;min-height:420px;border:1px solid #4b5563;
+            border-radius:10px;background:#000}
+            button{width:100%;padding:16px;margin-top:12px;border:0;border-radius:10px;
+            background:#15803d;color:white;font-size:17px;font-weight:700}
+            button:disabled{opacity:.55}#status{padding:10px;line-height:1.8}
+            small{color:#cbd5e1}
+          </style>
+        </head>
+        <body>
+          <header><strong>ورود به YouTube روی مرورگر GitHub Runner</strong><br>
+            ابتدا در پنجرهٔ مرورگر وارد حساب YouTube شو. وقتی تصویر حساب و ورودت را تأیید کردی، دکمهٔ سبز پایین را بزن.
+            <br><small>پس از تأیید، مرورگر بسته می‌شود و کوکی‌ها فقط روی همین Runner برای دانلود استفاده می‌شوند؛ هیچ نشست مرورگری به‌صورت Artifact ذخیره نمی‌شود.</small>
+          </header>
+          <main>
+            <iframe id="viewer" class="viewer" allow="clipboard-read; clipboard-write" title="Remote Chrome"></iframe>
+            <button id="finish" type="button" onclick="finishLogin()">ورود کامل شد؛ شروع دانلود و تبدیل</button>
+            <div id="status" role="status">در حال اتصال به مرورگر...</div>
+          </main>
+          <script>
+            const params = new URLSearchParams({
+              host: location.hostname,
+              port: location.port || (location.protocol === 'https:' ? '443' : '80'),
+              path: 'websockify',
+              encrypt: String(location.protocol === 'https:'),
+              autoconnect: 'true',
+              resize: 'scale',
+              quality: '6',
+              compression: '2'
+            });
+            document.getElementById('viewer').src = '/vnc.html?' + params.toString();
+            async function finishLogin() {
+              const button = document.getElementById('finish');
+              const status = document.getElementById('status');
+              button.disabled = true;
+              button.textContent = 'در حال ثبت پایان ورود...';
+              try {
+                const response = await fetch('/complete', {
+                  method: 'POST',
+                  credentials: 'same-origin',
+                  headers: {'Content-Type': 'application/json'},
+                  body: '{}'
+                });
+                if (!response.ok) throw new Error('HTTP ' + response.status);
+                status.textContent = 'درخواست ثبت شد. Workflow در حال بررسی نشست و دانلود و تبدیل ویدئو است.';
+              } catch (error) {
+                button.disabled = false;
+                button.textContent = 'تلاش دوباره';
+                status.textContent = 'ثبت انجام نشد: ' + error.message;
+              }
+            }
+          </script>
+        </body></html>'''
+
+        def has_valid_session(headers):
+            global SESSION_EXPIRY
+            cookie = SimpleCookie()
+            try:
+                cookie.load(headers.get('Cookie', ''))
+            except Exception:
+                return False
+            morsel = cookie.get(COOKIE_NAME)
+            if morsel is None or not secrets.compare_digest(morsel.value, SESSION_VALUE):
+                return False
+            with SESSION_LOCK:
+                return time.time() < SESSION_EXPIRY
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                # Never log passwords, cookies, or request paths.
+                pass
+
+            def send_body(self, status, body, content_type='text/html; charset=utf-8', extra_headers=None):
+                encoded = body.encode('utf-8') if isinstance(body, str) else body
+                self.send_response(status)
+                self.send_header('Content-Type', content_type)
+                self.send_header('Content-Length', str(len(encoded)))
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Pragma', 'no-cache')
+                self.send_header('Referrer-Policy', 'no-referrer')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                if extra_headers:
+                    for name, value in extra_headers:
+                        self.send_header(name, value)
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def do_GET(self):
+                path = urlsplit(self.path).path
+                if path == '/health':
+                    self.send_body(200, b'ok', 'text/plain; charset=utf-8')
+                    return
+                if path == '/auth':
+                    valid = has_valid_session(self.headers)
+                    self.send_body(200 if valid else 401, b'ok' if valid else b'', 'text/plain; charset=utf-8')
+                    return
+                if path == '/login':
+                    self.send_body(200, LOGIN_PAGE.replace('{{ERROR}}', ''), extra_headers=[(
+                        'Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+                    )])
+                    return
+                if path == '/entry':
+                    if has_valid_session(self.headers):
+                        self.send_body(200, APP_PAGE, extra_headers=[(
+                            'Content-Security-Policy',
+                            "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                            "frame-src 'self'; connect-src 'self' wss:; img-src 'self' data:; "
+                            "object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+                        )])
+                    else:
+                        self.send_body(200, LOGIN_PAGE.replace('{{ERROR}}', ''), extra_headers=[(
+                            'Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+                        )])
+                    return
+                self.send_body(404, 'Not found', 'text/plain; charset=utf-8')
+
+            def do_POST(self):
+                global SESSION_EXPIRY
+                path = urlsplit(self.path).path
+                if path == '/login':
+                    length = int(self.headers.get('Content-Length', '0') or '0')
+                    if length < 0 or length > 8192:
+                        self.send_body(413, 'Request too large', 'text/plain; charset=utf-8')
+                        return
+                    raw = self.rfile.read(length).decode('utf-8', 'replace')
+                    supplied = parse_qs(raw, keep_blank_values=True).get('password', [''])[0]
+
+                    now = time.time()
+                    with FAILED_LOCK:
+                        FAILED_LOGINS[:] = [stamp for stamp in FAILED_LOGINS if now - stamp < 60]
+                        blocked = len(FAILED_LOGINS) >= 8
+                    if blocked:
+                        self.send_body(429, LOGIN_PAGE.replace('{{ERROR}}', '<p class="error">تعداد تلاش‌ها زیاد است. یک دقیقه بعد دوباره امتحان کن.</p>'))
+                        return
+
+                    if not secrets.compare_digest(supplied.encode('utf-8'), ACCESS_PASSWORD.encode('utf-8')):
+                        with FAILED_LOCK:
+                            FAILED_LOGINS.append(now)
+                        self.send_body(401, LOGIN_PAGE.replace('{{ERROR}}', '<p class="error">رمز واردشده صحیح نیست.</p>'))
+                        return
+
+                    with SESSION_LOCK:
+                        SESSION_EXPIRY = time.time() + SESSION_MAX_AGE
+                    cookie_value = (
+                        f'{COOKIE_NAME}={SESSION_VALUE}; Path=/; HttpOnly; Secure; '
+                        f'SameSite=Strict; Max-Age={SESSION_MAX_AGE}'
+                    )
+                    self.send_body(303, b'', 'text/plain; charset=utf-8', [
+                        ('Location', '/'), ('Set-Cookie', cookie_value)
+                    ])
+                    return
+
+                if path == '/complete':
+                    if not has_valid_session(self.headers):
+                        self.send_body(401, 'Unauthorized', 'text/plain; charset=utf-8')
+                        return
+                    fetch_site = self.headers.get('Sec-Fetch-Site', '')
+                    if fetch_site and fetch_site not in ('same-origin', 'none'):
+                        self.send_body(403, 'Cross-site request rejected', 'text/plain; charset=utf-8')
+                        return
+                    COMPLETE_FILE.write_text('complete\n', encoding='utf-8')
+                    self.send_body(200, json.dumps({'ok': True}), 'application/json; charset=utf-8')
+                    return
+
+                self.send_body(404, 'Not found', 'text/plain; charset=utf-8')
+
+            def do_HEAD(self):
+                self.send_error(405)
+
+        if len(ACCESS_PASSWORD) < 20:
+            raise SystemExit('BROWSER_ACCESS_PASSWORD must contain at least 20 characters.')
+        server = ThreadingHTTPServer(('127.0.0.1', 8081), Handler)
+        server.daemon_threads = True
+        server.serve_forever(poll_interval=0.5)
+        PY
+
+        BROWSER_ACCESS_PASSWORD="$ACCESS_PASSWORD_LOCAL" nohup python3 "$RUNNER_TEMP/session-control.py" \
+          >"$RUNNER_TEMP/session-control.log" 2>&1 &
+        unset ACCESS_PASSWORD_LOCAL
+        echo $! > "$RUNNER_TEMP/session-control.pid"
+
+        sudo tee /etc/nginx/conf.d/youtube-session.conf >/dev/null <<'NGINX'
+        server {
+            listen 127.0.0.1:8080;
+            server_name _;
+            access_log off;
+            client_max_body_size 16k;
+
+            location = / {
+                proxy_pass http://127.0.0.1:8081/entry;
+                proxy_set_header Host $http_host;
+                proxy_set_header Cookie $http_cookie;
+            }
+
+            location = /login {
+                proxy_pass http://127.0.0.1:8081/login;
+                proxy_set_header Host $http_host;
+                proxy_set_header Cookie $http_cookie;
+            }
+
+            location = /__auth_check {
+                internal;
+                proxy_pass http://127.0.0.1:8081/auth;
+                proxy_pass_request_body off;
+                proxy_set_header Content-Length "";
+                proxy_set_header Host $http_host;
+                proxy_set_header Cookie $http_cookie;
+            }
+
+            location = /complete {
+                auth_request /__auth_check;
+                proxy_pass http://127.0.0.1:8081/complete;
+                proxy_set_header Host $http_host;
+                proxy_set_header Cookie $http_cookie;
+            }
+
+            location = /websockify {
+                auth_request /__auth_check;
+                proxy_pass http://127.0.0.1:6080/websockify;
+                proxy_http_version 1.1;
+                proxy_set_header Upgrade $http_upgrade;
+                proxy_set_header Connection "upgrade";
+                proxy_set_header Host $http_host;
+                proxy_set_header Cookie $http_cookie;
+                proxy_read_timeout 3600s;
+                proxy_send_timeout 3600s;
+                proxy_buffering off;
+            }
+
+            location / {
+                auth_request /__auth_check;
+                root /usr/share/novnc;
+                try_files $uri $uri/ =404;
+                add_header Cache-Control "no-store" always;
+                add_header Referrer-Policy "no-referrer" always;
+                add_header X-Content-Type-Options "nosniff" always;
+            }
+        }
+        NGINX
+
+        sudo rm -f /etc/nginx/sites-enabled/default
+        sudo nginx -t
+        sudo systemctl stop nginx >/dev/null 2>&1 || true
+        sudo nginx
+
+        for i in $(seq 1 30); do
+          if curl -fsS http://127.0.0.1:8081/health | grep -qx ok; then
+            break
+          fi
+          sleep 1
+        done
+        curl -fsS http://127.0.0.1:8081/health | grep -qx ok
+
+        LOGIN_STATUS="$(curl -sS -o "$RUNNER_TEMP/login-check.html" -w '%{http_code}' http://127.0.0.1:8080/)"
+        [[ "$LOGIN_STATUS" == "200" ]]
+        grep -q 'BROWSER_ACCESS_PASSWORD' "$RUNNER_TEMP/login-check.html"
+
+        PROTECTED_STATUS="$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/vnc.html)"
+        [[ "$PROTECTED_STATUS" == "401" ]] || {
+          echo "::error::The noVNC endpoint is not protected by the session gate."
+          exit 1
+        }
+
+        setsid google-chrome-stable \
+          --user-data-dir="$PROFILE_DIR" \
+          --password-store=basic \
+          --no-first-run \
+          --no-default-browser-check \
+          --disable-dev-shm-usage \
+          --disable-background-networking \
+          --disable-sync \
+          --new-window https://www.youtube.com/ \
+          >"$RUNNER_TEMP/chrome.log" 2>&1 &
+        echo $! > "$RUNNER_TEMP/chrome.pid"
+
+        echo "COMPLETE_FILE=$COMPLETE_FILE" >> "$GITHUB_ENV"
+        echo "Remote Chrome and password-protected browser gateway started."
+    - name: Create temporary Cloudflare Quick Tunnel
+      id: tunnel
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        curl -fsSL --retry 5 --retry-delay 2 \
+          https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+          -o "$RUNNER_TEMP/cloudflared"
+        sudo install -m 0755 "$RUNNER_TEMP/cloudflared" /usr/local/bin/cloudflared
+        cloudflared --version
+
+        nohup cloudflared tunnel \
+          --url http://127.0.0.1:8080 \
+          --no-autoupdate \
+          --loglevel info \
+          >"$RUNNER_TEMP/cloudflared.log" 2>&1 &
+        CLOUDFLARED_PID=$!
+        echo "$CLOUDFLARED_PID" > "$RUNNER_TEMP/cloudflared.pid"
+
+        TUNNEL_URL=""
+        for i in $(seq 1 90); do
+          TUNNEL_URL="$(grep -Eo 'https://[A-Za-z0-9-]+\.trycloudflare\.com' "$RUNNER_TEMP/cloudflared.log" | tail -n 1 || true)"
+          if [[ -n "$TUNNEL_URL" ]]; then
+            break
+          fi
+          if ! kill -0 "$CLOUDFLARED_PID" 2>/dev/null; then
+            tail -n 100 "$RUNNER_TEMP/cloudflared.log" || true
+            echo "::error::cloudflared stopped before creating the tunnel."
+            exit 1
+          fi
+          sleep 2
+        done
+
+        if [[ -z "$TUNNEL_URL" ]]; then
+          tail -n 100 "$RUNNER_TEMP/cloudflared.log" || true
+          echo "::error::Could not obtain a trycloudflare.com URL."
+          exit 1
+        fi
+
+        echo "tunnel_url=$TUNNEL_URL" >> "$GITHUB_OUTPUT"
+        {
+          echo "## Protected YouTube sign-in browser is ready"
+          echo
+          echo "**Open this link:** $TUNNEL_URL"
+          echo
+          echo "1. The page asks for the password stored in Repository Secrets as **BROWSER_ACCESS_PASSWORD**."
+          echo "2. After signing in to the browser gateway, sign in to YouTube in the remote Chrome window."
+          echo "3. When you can see your signed-in YouTube account, press **ورود کامل شد؛ شروع دانلود و تبدیل** below the browser."
+          echo "4. Keep this workflow running until it finishes. The YouTube login window remains open for $LOGIN_TIMEOUT_MINUTES minutes."
+          echo
+          echo "The link alone does not grant browser access. Do not share the password. The session cookie and YouTube cookies are not written to logs."
+        } >> "$GITHUB_STEP_SUMMARY"
+        echo "::notice title=Open the protected YouTube browser::$TUNNEL_URL"
+    - name: Wait for YouTube sign-in to finish
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        DEADLINE=$((SECONDS + LOGIN_TIMEOUT_MINUTES * 60))
+        echo "The protected browser link is available in this run's Summary."
+
+        while [[ ! -f "$COMPLETE_FILE" ]]; do
+          if (( SECONDS >= DEADLINE )); then
+            echo "::error::Login window timed out. Run this workflow again and finish sign-in before the timeout."
             exit 1
           fi
 
-          if [[ -z "${YOUTUBE_SESSION_KEY:-}" || ! "$YOUTUBE_SESSION_KEY" =~ ^[0-9a-fA-F]{64}$ ]]; then
-            echo "::error::Missing or invalid repository secret YOUTUBE_SESSION_KEY. Run the updated YouTube Session workflow successfully first."
+          if [[ -f "$RUNNER_TEMP/cloudflared.pid" ]] && ! kill -0 "$(cat "$RUNNER_TEMP/cloudflared.pid")" 2>/dev/null; then
+            tail -n 80 "$RUNNER_TEMP/cloudflared.log" || true
+            echo "::error::Cloudflare Tunnel stopped while waiting for sign-in."
             exit 1
           fi
 
-          case "$MAX_HEIGHT" in
-            360|480|720|1080) ;;
-            *) echo "::error::Unsupported maximum height."; exit 2 ;;
-          esac
-
-          case "$ASPECT_RATIO" in
-            "16:9"|"4:3") ;;
-            *) echo "::error::Unsupported output aspect ratio."; exit 2 ;;
-          esac
-
-          echo "Inputs and the encrypted-session key are present."
-
-      - name: Find the latest successful updated YouTube session run
-        id: session-run
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -Eeuo pipefail
-
-          RUN_IDS="$(gh api \
-            --method GET \
-            "repos/$GITHUB_REPOSITORY/actions/workflows/youtube-session-bootstrap.yml/runs" \
-            -f branch="$DEFAULT_BRANCH" \
-            -f event=workflow_dispatch \
-            -f status=completed \
-            -F per_page=100 \
-            --jq '.workflow_runs | map(select(.conclusion == "success")) | sort_by(.created_at) | reverse | .[].id')"
-
-          if [[ -z "$RUN_IDS" ]]; then
-            echo "::error::No successful YouTube Session workflow run was found on the default branch. Run the updated login workflow first."
+          if [[ -f "$RUNNER_TEMP/chrome.pid" ]] && ! kill -0 "$(cat "$RUNNER_TEMP/chrome.pid")" 2>/dev/null; then
+            tail -n 80 "$RUNNER_TEMP/chrome.log" || true
+            echo "::error::Chrome exited while waiting for sign-in."
             exit 1
           fi
+          sleep 5
+        done
+        echo "The browser reported that sign-in is complete. The profile will now be closed and checked."
+    - name: Close Chrome and stop remote services
+      if: always()
+      shell: bash
+      run: |
+        set +e
 
-          RUN_ID=""
-          while IFS= read -r CANDIDATE_RUN_ID; do
-            [[ "$CANDIDATE_RUN_ID" =~ ^[0-9]+$ ]] || continue
-            ARTIFACT_PRESENT="$(gh api \
-              "repos/$GITHUB_REPOSITORY/actions/runs/$CANDIDATE_RUN_ID/artifacts" \
-              --jq 'any(.artifacts[]; .name == "youtube-session-cookies-v2" and .expired == false)')"
-            if [[ "$ARTIFACT_PRESENT" == "true" ]]; then
-              RUN_ID="$CANDIDATE_RUN_ID"
-              break
-            fi
-          done <<< "$RUN_IDS"
+        if [[ -f "$RUNNER_TEMP/chrome.pid" ]]; then
+          CHROME_PID="$(cat "$RUNNER_TEMP/chrome.pid")"
+          kill -TERM -- "-$CHROME_PID" 2>/dev/null || kill -TERM "$CHROME_PID" 2>/dev/null
+          for i in $(seq 1 15); do
+            kill -0 "$CHROME_PID" 2>/dev/null || break
+            sleep 1
+          done
+          kill -KILL -- "-$CHROME_PID" 2>/dev/null || true
+        fi
 
-          if [[ -z "$RUN_ID" ]]; then
-            echo "::error::No unexpired youtube-session-cookies-v2 artifact was found in the last 100 successful login runs. Run the updated YouTube Session workflow again."
-            exit 1
+        for name in cloudflared websockify x11vnc session-control openbox xvfb; do
+          pid_file="$RUNNER_TEMP/$name.pid"
+          if [[ -f "$pid_file" ]]; then
+            kill -TERM "$(cat "$pid_file")" 2>/dev/null || true
           fi
+        done
+        sudo nginx -s quit >/dev/null 2>&1 || true
+        true
+    - name: Verify and export the YouTube cookie jar
+      if: success()
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        umask 077
+        "$RUNNER_TEMP/hivion-venv/bin/python" - <<'PY'
+        import os
+        import time
+        from pathlib import Path
+        from yt_dlp.cookies import extract_cookies_from_browser
 
-          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
-          echo "Using the newest successful compatible YouTube session run: $RUN_ID"
+        profile = os.environ['PROFILE_DIR']
+        output = Path(os.environ['RUNNER_TEMP']) / 'youtube-cookies.txt'
+        jar = extract_cookies_from_browser('chrome', profile, keyring='BASICTEXT')
+        cookies = list(jar)
+        if not cookies:
+            raise SystemExit('No cookies could be decrypted from the Chrome profile.')
 
-      - name: Download the encrypted cookie artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: youtube-session-cookies-v2
-          path: ${{ runner.temp }}/youtube-session-artifact
-          run-id: ${{ steps.session-run.outputs.run_id }}
-          github-token: ${{ github.token }}
+        auth_names = {
+            'SAPISID', 'APISID', 'SID', 'HSID',
+            '__Secure-1PSID', '__Secure-3PSID',
+            '__Secure-1PSIDTS', '__Secure-3PSIDTS',
+            '__Secure-1PAPISID', '__Secure-3PAPISID',
+            '__Secure-1PSIDCC', '__Secure-3PSIDCC',
+        }
+        auth_domains = ('google.com', 'youtube.com')
 
-      - name: Decrypt and validate the YouTube cookie jar
-        shell: bash
-        env:
-          YOUTUBE_SESSION_KEY: ${{ secrets.YOUTUBE_SESSION_KEY }}
-        run: |
-          set -Eeuo pipefail
-          umask 077
+        def belongs_to_auth_domain(domain):
+            normalized = domain.lstrip('.').lower()
+            return any(
+                normalized == allowed or normalized.endswith('.' + allowed)
+                for allowed in auth_domains
+            )
 
-          ENCRYPTED_FILE="$RUNNER_TEMP/youtube-session-artifact/youtube-cookies.txt.aesgcm"
-          COOKIE_FILE="$RUNNER_TEMP/youtube-cookies.txt"
-          test -s "$ENCRYPTED_FILE" || {
-            echo "::error::The encrypted cookie artifact is missing or empty. Run the login workflow again."
-            exit 1
-          }
+        now = time.time()
+        has_google_session = any(
+            cookie.name in auth_names
+            and belongs_to_auth_domain(cookie.domain)
+            and (cookie.expires is None or cookie.expires == 0 or cookie.expires > now)
+            for cookie in cookies
+        )
+        if not has_google_session:
+            raise SystemExit(
+                'Chrome cookies were readable, but no active Google/YouTube sign-in cookie was found. '
+                'Sign in fully, confirm the account avatar, then press Finish.'
+            )
 
-          python3 -m venv "$RUNNER_TEMP/hivion-venv"
-          "$RUNNER_TEMP/hivion-venv/bin/python" -m pip install \
-            --disable-pip-version-check --quiet --upgrade pip
-          "$RUNNER_TEMP/hivion-venv/bin/python" -m pip install \
-            --disable-pip-version-check --quiet cryptography
+        jar.save(str(output), ignore_discard=True, ignore_expires=True)
+        if not output.is_file() or output.stat().st_size < 128:
+            raise SystemExit('The exported Netscape cookie jar is empty or unexpectedly small.')
 
-          "$RUNNER_TEMP/hivion-venv/bin/python" - <<'PY'
-          import os
-          from pathlib import Path
-          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        print(f'PASS: yt-dlp decrypted {len(cookies)} cookies and exported the authenticated cookie jar. Values were not printed.')
+        PY
 
-          key_hex = os.environ.get('YOUTUBE_SESSION_KEY', '')
-          if len(key_hex) != 64:
-              raise SystemExit('YOUTUBE_SESSION_KEY is malformed or missing.')
-          try:
-              key = bytes.fromhex(key_hex)
-          except ValueError as exc:
-              raise SystemExit('YOUTUBE_SESSION_KEY is not valid hexadecimal.') from exc
+                  chmod 600 "$RUNNER_TEMP/youtube-cookies.txt"
+    - name: Install FFmpeg and prepare directories
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends ffmpeg
+        mkdir -p "$WORK_DIR/download" "$OUTPUT_DIR" "$DIAG_DIR"
+        ffmpeg -version | head -n 1
+        ffprobe -version | head -n 1
+        node --version
+        "$RUNNER_TEMP/hivion-venv/bin/yt-dlp" --version
+    - name: Download the selected YouTube video
+      id: download
+      shell: bash
+      env:
+        VIDEO_ID: ${{ steps.validate.outputs.video_id }}
+      run: |
+        set -Eeuo pipefail
+        COOKIE_FILE="$RUNNER_TEMP/youtube-cookies.txt"
+        test -s "$COOKIE_FILE" || {
+          echo "::error::The exported cookie jar is missing."
+          exit 1
+        }
 
-          encrypted_path = Path(os.environ['RUNNER_TEMP']) / 'youtube-session-artifact' / 'youtube-cookies.txt.aesgcm'
-          blob = encrypted_path.read_bytes()
-          if len(blob) < 36 or blob[:8] != b'YTCOOK02':
-              raise SystemExit('Encrypted cookie artifact has an invalid or unsupported format header.')
+        # The browser profile has been closed after cookie extraction. yt-dlp now reads
+        # the short-lived cookie jar from this same runner and network connection.
+        "$RUNNER_TEMP/hivion-venv/bin/yt-dlp" \
+          --ignore-config \
+          --cookies "$COOKIE_FILE" \
+          --no-playlist \
+          --newline \
+          --progress \
+          --js-runtimes node \
+          --retries 10 \
+          --fragment-retries 10 \
+          --extractor-retries 5 \
+          --file-access-retries 3 \
+          --retry-sleep "http:exp=2:20" \
+          --socket-timeout 30 \
+          --concurrent-fragments 4 \
+          --format "bv*[height<=${MAX_HEIGHT}]+ba/b[height<=${MAX_HEIGHT}]" \
+          --merge-output-format mkv \
+          --output "$WORK_DIR/download/%(id)s.%(ext)s" \
+          --print-to-file after_move:filepath "$WORK_DIR/source-path.txt" \
+          "$VIDEO_URL"
 
-          nonce, ciphertext = blob[8:20], blob[20:]
-          aad = b'hivion-youtube-cookies-v2:' + os.environ['GITHUB_REPOSITORY'].encode('utf-8')
-          try:
-              plaintext = AESGCM(key).decrypt(nonce, ciphertext, aad)
-          except Exception as exc:
-              raise SystemExit('Cookie artifact authentication/decryption failed. The artifact and YOUTUBE_SESSION_KEY do not match.') from exc
+        test -s "$WORK_DIR/source-path.txt" || {
+          echo "::error::yt-dlp did not create a source-path record. Check the download log and session validity."
+          exit 1
+        }
 
-          cookie_path = Path(os.environ['RUNNER_TEMP']) / 'youtube-cookies.txt'
-          cookie_path.write_bytes(plaintext)
-          os.chmod(cookie_path, 0o600)
-          encrypted_path.unlink()
-          print(f'Authenticated encrypted cookie jar restored ({len(plaintext)} bytes).')
-          PY
+        mapfile -t SOURCE_PATH_LINES < "$WORK_DIR/source-path.txt"
+        if [[ ${#SOURCE_PATH_LINES[@]} -ne 1 ]]; then
+          echo "::error::Expected exactly one downloaded media file, but received ${#SOURCE_PATH_LINES[@]} paths."
+          exit 1
+        fi
+        SOURCE_PATH="${SOURCE_PATH_LINES[0]}"
+        case "$SOURCE_PATH" in
+          "$WORK_DIR"/download/*) ;;
+          *) echo "::error::yt-dlp returned a path outside the temporary download directory."; exit 1 ;;
+        esac
+        test -s "$SOURCE_PATH" || {
+          echo "::error::The downloaded media file is missing or empty."
+          exit 1
+        }
 
-          "$RUNNER_TEMP/hivion-venv/bin/python" - <<'PY'
-          import os
-          import time
-          from pathlib import Path
+        ffprobe -v error \
+          -show_entries 'format=duration,size:stream=codec_type,codec_name,width,height,sample_aspect_ratio,display_aspect_ratio:stream_side_data=rotation' \
+          -of json "$SOURCE_PATH" > "$DIAG_DIR/source-probe.json"
 
-          cookie_path = Path(os.environ['RUNNER_TEMP']) / 'youtube-cookies.txt'
-          if not cookie_path.is_file() or cookie_path.stat().st_size < 128:
-              raise SystemExit('Decrypted cookie jar is missing or unexpectedly small.')
+        SOURCE_PATH="$SOURCE_PATH" python3 - <<'PY'
+        import json
+        import os
+        from pathlib import Path
 
-          # yt-dlp writes Netscape cookies with a custom #HttpOnly_ prefix and
-          # stores browser session cookies with expires=0. Parse those details
-          # explicitly; Python's stock MozillaCookieJar mishandles both cases.
-          lines = cookie_path.read_text(encoding='utf-8').splitlines()
-          if not lines or not lines[0].startswith('# Netscape HTTP Cookie File'):
-              raise SystemExit('Decrypted cookie jar is not a yt-dlp Netscape-format cookie file.')
+        probe_path = Path(os.environ['DIAG_DIR']) / 'source-probe.json'
+        data = json.loads(probe_path.read_text(encoding='utf-8'))
+        streams = data.get('streams', [])
+        video = next((stream for stream in streams if stream.get('codec_type') == 'video'), None)
+        if not video:
+            raise SystemExit('Downloaded file contains no video stream.')
+        if int(video.get('width') or 0) <= 0 or int(video.get('height') or 0) <= 0:
+            raise SystemExit('Downloaded video has invalid dimensions.')
+        fmt = data.get('format', {})
+        try:
+            duration = float(fmt.get('duration', 0))
+            size = int(fmt.get('size', 0))
+        except (TypeError, ValueError):
+            raise SystemExit('ffprobe could not determine source duration or file size.')
+        if duration <= 0 or size <= 0:
+            raise SystemExit('Downloaded media has invalid duration or size.')
+        print(f'Source verified: {video["width"]}x{video["height"]}, {duration:.2f} seconds, {size} bytes.')
+        PY
 
-          auth_names = {
-              'SAPISID', 'APISID', 'SID', 'HSID',
-              '__Secure-1PSID', '__Secure-3PSID',
-              '__Secure-1PSIDTS', '__Secure-3PSIDTS',
-              '__Secure-1PAPISID', '__Secure-3PAPISID',
-              '__Secure-1PSIDCC', '__Secure-3PSIDCC',
-          }
-          allowed_domains = ('google.com', 'youtube.com')
-          now = int(time.time())
-          cookie_count = 0
-          valid_auth = False
+        echo "source_path=$SOURCE_PATH" >> "$GITHUB_OUTPUT"
+        echo "The source video downloaded and passed ffprobe validation."
+    - name: Convert to PAL MPEG-2 Program Stream for Hivion
+      id: convert
+      shell: bash
+      env:
+        SOURCE_PATH: ${{ steps.download.outputs.source_path }}
+        VIDEO_ID: ${{ steps.validate.outputs.video_id }}
+      run: |
+        set -Eeuo pipefail
 
-          for line_number, line in enumerate(lines[1:], start=2):
-              if not line:
-                  continue
-              if line.startswith('#HttpOnly_'):
-                  line = line[len('#HttpOnly_'):]
-              elif line.startswith('#'):
-                  continue
+        case "$ASPECT_RATIO" in
+          "16:9") TARGET_SAR="64/45"; EXPECTED_SAR="64:45" ;;
+          "4:3")  TARGET_SAR="16/15"; EXPECTED_SAR="16:15" ;;
+          *) echo "::error::Unsupported aspect ratio."; exit 2 ;;
+        esac
 
-              fields = line.split('\t')
-              if len(fields) != 7:
-                  raise SystemExit(f'Invalid Netscape cookie entry on line {line_number}.')
-              domain, include_subdomains, path, secure, expires, name, value = fields
-              if include_subdomains not in ('TRUE', 'FALSE') or secure not in ('TRUE', 'FALSE'):
-                  raise SystemExit(f'Invalid cookie flags on line {line_number}.')
-              cookie_count += 1
+        test -s "$SOURCE_PATH" || {
+          echo "::error::The validated source video is no longer available."
+          exit 1
+        }
 
-              normalized_domain = domain.lstrip('.').lower()
-              is_auth_domain = any(
-                  normalized_domain == allowed or normalized_domain.endswith('.' + allowed)
-                  for allowed in allowed_domains
-              )
-              if name not in auth_names or not is_auth_domain:
-                  continue
+        # Compute the active image dimensions in the 720x576 pixel canvas.
+        # The calculation accounts for the output sample aspect ratio; simply
+        # scaling to 720x576 and changing SAR afterwards would distort the picture.
+        read -r SCALE_WIDTH SCALE_HEIGHT SOURCE_DAR < <(python3 - <<'PY'
+        import json
+        import os
+        from fractions import Fraction
+        from pathlib import Path
 
-              # yt-dlp records non-expiring browser session cookies as 0.
-              if not expires or expires == '0':
-                  cookie_is_active = True
-              else:
-                  try:
-                      cookie_is_active = float(expires) > now
-                  except ValueError:
-                      raise SystemExit(f'Invalid cookie expiration on line {line_number}.')
-              valid_auth = valid_auth or cookie_is_active
+        def parse_ratio(value, fallback=Fraction(1, 1)):
+            if not value or value in ('N/A', '0:1', '0/1'):
+                return fallback
+            try:
+                if ':' in str(value):
+                    numerator, denominator = str(value).split(':', 1)
+                    return Fraction(int(numerator), int(denominator))
+                return Fraction(str(value))
+            except (ValueError, ZeroDivisionError):
+                return fallback
 
-          if cookie_count == 0:
-              raise SystemExit('Decrypted cookie jar contains no cookie entries.')
-          if not valid_auth:
-              raise SystemExit('The decrypted cookie jar contains no active recognized Google/YouTube authentication cookie. Run the login workflow again.')
+        data = json.loads((Path(os.environ['DIAG_DIR']) / 'source-probe.json').read_text(encoding='utf-8'))
+        video = next((stream for stream in data.get('streams', []) if stream.get('codec_type') == 'video'), None)
+        if video is None:
+            raise SystemExit('No source video stream is available for aspect-ratio calculation.')
 
-          print(f'Cookie validation passed: {cookie_count} cookie entries loaded; values were not printed.')
-          PY
+        width = int(video['width'])
+        height = int(video['height'])
+        if width <= 0 or height <= 0:
+            raise SystemExit('Invalid source dimensions.')
 
-      - name: Install yt-dlp with YouTube JavaScript challenge support
-        uses: AnimMouse/setup-yt-dlp@v3
-        with:
-          nightly: true
-          ffmpeg: false
-          aria2: false
-          ejs-node: true
+        source_sar = parse_ratio(video.get('sample_aspect_ratio'))
+        source_dar = Fraction(width, height) * source_sar
 
-      - name: Install FFmpeg and prepare directories
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg
-          mkdir -p "$WORK_DIR/download" "$OUTPUT_DIR" "$DIAG_DIR"
-          ffmpeg -version | head -n 1
-          ffprobe -version | head -n 1
-          node --version
-          yt-dlp --version
+        rotation = 0.0
+        for item in video.get('side_data_list', []):
+            try:
+                rotation = float(item.get('rotation', 0.0))
+            except (TypeError, ValueError):
+                rotation = 0.0
+            if rotation:
+                break
+        if int(round(abs(rotation))) % 180 == 90:
+            source_dar = 1 / source_dar
 
-      - name: Validate the YouTube URL
-        id: validate
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          python3 - <<'PY'
-          import os
-          import re
-          import sys
-          from urllib.parse import parse_qs, urlsplit
+        target_dar = Fraction(16, 9) if os.environ['ASPECT_RATIO'] == '16:9' else Fraction(4, 3)
+        target_sar = target_dar / Fraction(720, 576)
+        content_pixel_ar = source_dar / target_sar
+        canvas_pixel_ar = Fraction(720, 576)
 
-          raw = os.environ.get('VIDEO_URL', '').strip()
-          if not raw or len(raw) > 2048:
-              raise SystemExit('::error::YouTube URL is empty or too long.')
+        def even(value):
+            result = int(round(float(value) / 2.0) * 2)
+            return max(2, result)
 
-          try:
-              parsed = urlsplit(raw)
-              host = (parsed.hostname or '').lower().rstrip('.')
-              _ = parsed.port
-          except ValueError:
-              raise SystemExit('::error::Malformed YouTube URL.')
+        if content_pixel_ar >= canvas_pixel_ar:
+            out_width = 720
+            out_height = min(576, even(Fraction(720, 1) / content_pixel_ar))
+        else:
+            out_height = 576
+            out_width = min(720, even(Fraction(576, 1) * content_pixel_ar))
 
-          allowed_hosts = {
-              'youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com',
-              'youtu.be', 'www.youtu.be',
-          }
-          if parsed.scheme not in ('https', 'http') or host not in allowed_hosts:
-              raise SystemExit('::error::Only standard YouTube and youtu.be URLs are accepted.')
-          if parsed.username or parsed.password or parsed.port not in (None, 80, 443):
-              raise SystemExit('::error::The URL must not contain credentials or a non-standard port.')
+        print(out_width, out_height, f'{source_dar.numerator}/{source_dar.denominator}')
+        PY
+        )
 
-          video_id = None
-          if host in ('youtu.be', 'www.youtu.be'):
-              parts = [part for part in parsed.path.split('/') if part]
-              video_id = parts[0] if parts else None
-          elif parsed.path == '/watch':
-              values = parse_qs(parsed.query).get('v', [])
-              video_id = values[0] if values else None
-          else:
-              parts = [part for part in parsed.path.split('/') if part]
-              if len(parts) >= 2 and parts[0] in ('shorts', 'live', 'embed', 'v'):
-                  video_id = parts[1]
+        if [[ ! "$SCALE_WIDTH" =~ ^[0-9]+$ || ! "$SCALE_HEIGHT" =~ ^[0-9]+$ ]]; then
+          echo "::error::Could not calculate valid output image dimensions."
+          exit 1
+        fi
+        if (( SCALE_WIDTH < 2 || SCALE_WIDTH > 720 || SCALE_HEIGHT < 2 || SCALE_HEIGHT > 576 || SCALE_WIDTH % 2 != 0 || SCALE_HEIGHT % 2 != 0 )); then
+          echo "::error::Calculated image dimensions are outside the valid even 720x576 canvas."
+          exit 1
+        fi
 
-          if not video_id or not re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id):
-              raise SystemExit('::error::The URL does not contain a valid supported 11-character YouTube video ID.')
+        OUT="$OUTPUT_DIR/${VIDEO_ID}_Hivion.mpg"
+        FILTER="scale=${SCALE_WIDTH}:${SCALE_HEIGHT}:flags=lanczos,pad=720:576:(ow-iw)/2:(oh-ih)/2:color=black,setsar=${TARGET_SAR}"
 
-          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
-              output.write(f'video_id={video_id}\n')
-          print(f'Validated YouTube video ID: {video_id}')
-          PY
+        ffmpeg -hide_banner -y \
+          -i "$SOURCE_PATH" \
+          -map 0:v:0 -map 0:a:0? \
+          -map_metadata -1 \
+          -vf "$FILTER" \
+          -r 25 -fps_mode cfr \
+          -c:v mpeg2video \
+          -profile:v main -level:v main \
+          -pix_fmt yuv420p \
+          -b:v 6000k -maxrate 9000k -bufsize 1835008 \
+          -g 15 -bf 2 \
+          -aspect "$ASPECT_RATIO" \
+          -c:a mp2 -b:a 192k -ar 48000 -ac 2 \
+          -max_muxing_queue_size 2048 \
+          -f vob "$OUT"
 
-      - name: Download the selected YouTube video
-        id: download
-        shell: bash
-        env:
-          VIDEO_ID: ${{ steps.validate.outputs.video_id }}
-        run: |
-          set -Eeuo pipefail
-          COOKIE_FILE="$RUNNER_TEMP/youtube-cookies.txt"
-          test -s "$COOKIE_FILE" || {
-            echo "::error::The decrypted cookie jar is missing."
-            exit 1
-          }
+        test -s "$OUT" || {
+          echo "::error::FFmpeg did not create a valid non-empty MPG file."
+          exit 1
+        }
 
-          # No Chrome profile is restored on this runner. yt-dlp reads the
-          # short-lived Netscape cookie jar, which is deleted during cleanup.
-          yt-dlp \
-            --ignore-config \
-            --cookies "$COOKIE_FILE" \
-            --no-playlist \
-            --newline \
-            --progress \
-            --js-runtimes node \
-            --retries 10 \
-            --fragment-retries 10 \
-            --extractor-retries 5 \
-            --file-access-retries 3 \
-            --retry-sleep "http:exp=2:20" \
-            --socket-timeout 30 \
-            --concurrent-fragments 4 \
-            --format "bv*[height<=${MAX_HEIGHT}]+ba/b[height<=${MAX_HEIGHT}]" \
-            --merge-output-format mkv \
-            --output "$WORK_DIR/download/%(id)s.%(ext)s" \
-            --print-to-file after_move:filepath "$WORK_DIR/source-path.txt" \
-            "$VIDEO_URL"
+        ffprobe -v error \
+          -show_entries 'format=format_name,duration,size:stream=codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,sample_aspect_ratio,display_aspect_ratio,sample_rate,channels' \
+          -of json "$OUT" > "$DIAG_DIR/output-probe.json"
 
-          test -s "$WORK_DIR/source-path.txt" || {
-            echo "::error::yt-dlp did not create a source-path record. Check the download log and session validity."
-            exit 1
-          }
+        OUT="$OUT" EXPECTED_SAR="$EXPECTED_SAR" ASPECT_RATIO="$ASPECT_RATIO" python3 - <<'PY'
+        import json
+        import os
+        from fractions import Fraction
+        from pathlib import Path
 
-          mapfile -t SOURCE_PATH_LINES < "$WORK_DIR/source-path.txt"
-          if [[ ${#SOURCE_PATH_LINES[@]} -ne 1 ]]; then
-            echo "::error::Expected exactly one downloaded media file, but received ${#SOURCE_PATH_LINES[@]} paths."
-            exit 1
-          fi
-          SOURCE_PATH="${SOURCE_PATH_LINES[0]}"
-          case "$SOURCE_PATH" in
-            "$WORK_DIR"/download/*) ;;
-            *) echo "::error::yt-dlp returned a path outside the temporary download directory."; exit 1 ;;
-          esac
-          test -s "$SOURCE_PATH" || {
-            echo "::error::The downloaded media file is missing or empty."
-            exit 1
-          }
+        probe = json.loads((Path(os.environ['DIAG_DIR']) / 'output-probe.json').read_text(encoding='utf-8'))
+        streams = probe.get('streams', [])
+        video = next((stream for stream in streams if stream.get('codec_type') == 'video'), None)
+        audio = next((stream for stream in streams if stream.get('codec_type') == 'audio'), None)
+        if video is None:
+            raise SystemExit('Output validation failed: no video stream was found.')
+        if video.get('codec_name') != 'mpeg2video' or video.get('width') != 720 or video.get('height') != 576:
+            raise SystemExit('Output validation failed: expected 720x576 MPEG-2 video.')
+        if video.get('sample_aspect_ratio') != os.environ['EXPECTED_SAR']:
+            raise SystemExit(f'Output validation failed: expected SAR {os.environ["EXPECTED_SAR"]}, got {video.get("sample_aspect_ratio")}.')
 
-          ffprobe -v error \
-            -show_entries 'format=duration,size:stream=codec_type,codec_name,width,height,sample_aspect_ratio,display_aspect_ratio:stream_side_data=rotation' \
-            -of json "$SOURCE_PATH" > "$DIAG_DIR/source-probe.json"
+        frame_rate = video.get('avg_frame_rate') or video.get('r_frame_rate')
+        try:
+            parsed_rate = Fraction(frame_rate)
+        except (ValueError, ZeroDivisionError, TypeError):
+            raise SystemExit(f'Output validation failed: invalid frame rate {frame_rate!r}.')
+        if parsed_rate != Fraction(25, 1):
+            raise SystemExit(f'Output validation failed: expected 25 fps, got {frame_rate}.')
 
-          SOURCE_PATH="$SOURCE_PATH" python3 - <<'PY'
-          import json
-          import os
-          from pathlib import Path
+        expected_dar = os.environ['ASPECT_RATIO'].replace(':', ':')
+        actual_dar = video.get('display_aspect_ratio')
+        if actual_dar != expected_dar:
+            raise SystemExit(f'Output validation failed: expected display aspect ratio {expected_dar}, got {actual_dar}.')
 
-          probe_path = Path(os.environ['DIAG_DIR']) / 'source-probe.json'
-          data = json.loads(probe_path.read_text(encoding='utf-8'))
-          streams = data.get('streams', [])
-          video = next((stream for stream in streams if stream.get('codec_type') == 'video'), None)
-          if not video:
-              raise SystemExit('Downloaded file contains no video stream.')
-          if int(video.get('width') or 0) <= 0 or int(video.get('height') or 0) <= 0:
-              raise SystemExit('Downloaded video has invalid dimensions.')
-          fmt = data.get('format', {})
-          try:
-              duration = float(fmt.get('duration', 0))
-              size = int(fmt.get('size', 0))
-          except (TypeError, ValueError):
-              raise SystemExit('ffprobe could not determine source duration or file size.')
-          if duration <= 0 or size <= 0:
-              raise SystemExit('Downloaded media has invalid duration or size.')
-          print(f'Source verified: {video["width"]}x{video["height"]}, {duration:.2f} seconds, {size} bytes.')
-          PY
+        if audio:
+            if audio.get('codec_name') != 'mp2':
+                raise SystemExit('Output validation failed: audio codec is not MP2.')
+            if audio.get('sample_rate') != '48000' or audio.get('channels') != 2:
+                raise SystemExit('Output validation failed: expected 48 kHz stereo MP2 audio.')
 
-          echo "source_path=$SOURCE_PATH" >> "$GITHUB_OUTPUT"
-          echo "The source video downloaded and passed ffprobe validation."
+        fmt = probe.get('format', {})
+        if float(fmt.get('duration', 0) or 0) <= 0 or int(fmt.get('size', 0) or 0) <= 0:
+            raise SystemExit('Output validation failed: invalid output duration or size.')
+        print('ffprobe validation passed: PAL 720x576 MPEG-2, 25 fps, ' + expected_dar + ', ' + ('MP2 48 kHz stereo.' if audio else 'no source audio stream.'))
+        PY
 
-      - name: Convert to PAL MPEG-2 Program Stream for Hivion
-        id: convert
-        shell: bash
-        env:
-          SOURCE_PATH: ${{ steps.download.outputs.source_path }}
-          VIDEO_ID: ${{ steps.validate.outputs.video_id }}
-        run: |
-          set -Eeuo pipefail
+        # Decode the entire output, not merely its container header.
+        ffmpeg -hide_banner -v error -xerror \
+          -i "$OUT" -map 0:v:0 -map 0:a:0? -f null -
 
-          case "$ASPECT_RATIO" in
-            "16:9") TARGET_SAR="64/45"; EXPECTED_SAR="64:45" ;;
-            "4:3")  TARGET_SAR="16/15"; EXPECTED_SAR="16:15" ;;
-            *) echo "::error::Unsupported aspect ratio."; exit 2 ;;
-          esac
+        {
+          echo "Output: $OUT"
+          echo "Source display aspect ratio: $SOURCE_DAR"
+          echo "Output display aspect ratio: $ASPECT_RATIO"
+          echo "Active image area: ${SCALE_WIDTH}x${SCALE_HEIGHT} inside 720x576"
+          echo "Video: PAL MPEG-2, 720x576, 25 fps, yuv420p"
+          echo "Sample aspect ratio: $EXPECTED_SAR"
+          echo "Audio: MP2, 48 kHz, stereo (when source audio exists)"
+          echo "Container: MPEG Program Stream (VOB muxer; .mpg extension)"
+          echo "Full decode test: PASS"
+        } | tee "$OUTPUT_DIR/conversion-report.txt"
 
-          test -s "$SOURCE_PATH" || {
-            echo "::error::The validated source video is no longer available."
-            exit 1
-          }
-
-          # Compute the active image dimensions in the 720x576 pixel canvas.
-          # The calculation accounts for the output sample aspect ratio; simply
-          # scaling to 720x576 and changing SAR afterwards would distort the picture.
-          read -r SCALE_WIDTH SCALE_HEIGHT SOURCE_DAR < <(python3 - <<'PY'
-          import json
-          import os
-          from fractions import Fraction
-          from pathlib import Path
-
-          def parse_ratio(value, fallback=Fraction(1, 1)):
-              if not value or value in ('N/A', '0:1', '0/1'):
-                  return fallback
-              try:
-                  if ':' in str(value):
-                      numerator, denominator = str(value).split(':', 1)
-                      return Fraction(int(numerator), int(denominator))
-                  return Fraction(str(value))
-              except (ValueError, ZeroDivisionError):
-                  return fallback
-
-          data = json.loads((Path(os.environ['DIAG_DIR']) / 'source-probe.json').read_text(encoding='utf-8'))
-          video = next((stream for stream in data.get('streams', []) if stream.get('codec_type') == 'video'), None)
-          if video is None:
-              raise SystemExit('No source video stream is available for aspect-ratio calculation.')
-
-          width = int(video['width'])
-          height = int(video['height'])
-          if width <= 0 or height <= 0:
-              raise SystemExit('Invalid source dimensions.')
-
-          source_sar = parse_ratio(video.get('sample_aspect_ratio'))
-          source_dar = Fraction(width, height) * source_sar
-
-          rotation = 0.0
-          for item in video.get('side_data_list', []):
-              try:
-                  rotation = float(item.get('rotation', 0.0))
-              except (TypeError, ValueError):
-                  rotation = 0.0
-              if rotation:
-                  break
-          if int(round(abs(rotation))) % 180 == 90:
-              source_dar = 1 / source_dar
-
-          target_dar = Fraction(16, 9) if os.environ['ASPECT_RATIO'] == '16:9' else Fraction(4, 3)
-          target_sar = target_dar / Fraction(720, 576)
-          content_pixel_ar = source_dar / target_sar
-          canvas_pixel_ar = Fraction(720, 576)
-
-          def even(value):
-              result = int(round(float(value) / 2.0) * 2)
-              return max(2, result)
-
-          if content_pixel_ar >= canvas_pixel_ar:
-              out_width = 720
-              out_height = min(576, even(Fraction(720, 1) / content_pixel_ar))
-          else:
-              out_height = 576
-              out_width = min(720, even(Fraction(576, 1) * content_pixel_ar))
-
-          print(out_width, out_height, f'{source_dar.numerator}/{source_dar.denominator}')
-          PY
-          )
-
-          if [[ ! "$SCALE_WIDTH" =~ ^[0-9]+$ || ! "$SCALE_HEIGHT" =~ ^[0-9]+$ ]]; then
-            echo "::error::Could not calculate valid output image dimensions."
-            exit 1
-          fi
-          if (( SCALE_WIDTH < 2 || SCALE_WIDTH > 720 || SCALE_HEIGHT < 2 || SCALE_HEIGHT > 576 || SCALE_WIDTH % 2 != 0 || SCALE_HEIGHT % 2 != 0 )); then
-            echo "::error::Calculated image dimensions are outside the valid even 720x576 canvas."
-            exit 1
-          fi
-
-          OUT="$OUTPUT_DIR/${VIDEO_ID}_Hivion.mpg"
-          FILTER="scale=${SCALE_WIDTH}:${SCALE_HEIGHT}:flags=lanczos,pad=720:576:(ow-iw)/2:(oh-ih)/2:color=black,setsar=${TARGET_SAR}"
-
-          ffmpeg -hide_banner -y \
-            -i "$SOURCE_PATH" \
-            -map 0:v:0 -map 0:a:0? \
-            -map_metadata -1 \
-            -vf "$FILTER" \
-            -r 25 -fps_mode cfr \
-            -c:v mpeg2video \
-            -profile:v main -level:v main \
-            -pix_fmt yuv420p \
-            -b:v 6000k -maxrate 9000k -bufsize 1835008 \
-            -g 15 -bf 2 \
-            -aspect "$ASPECT_RATIO" \
-            -c:a mp2 -b:a 192k -ar 48000 -ac 2 \
-            -max_muxing_queue_size 2048 \
-            -f vob "$OUT"
-
-          test -s "$OUT" || {
-            echo "::error::FFmpeg did not create a valid non-empty MPG file."
-            exit 1
-          }
-
-          ffprobe -v error \
-            -show_entries 'format=format_name,duration,size:stream=codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,sample_aspect_ratio,display_aspect_ratio,sample_rate,channels' \
-            -of json "$OUT" > "$DIAG_DIR/output-probe.json"
-
-          OUT="$OUT" EXPECTED_SAR="$EXPECTED_SAR" ASPECT_RATIO="$ASPECT_RATIO" python3 - <<'PY'
-          import json
-          import os
-          from fractions import Fraction
-          from pathlib import Path
-
-          probe = json.loads((Path(os.environ['DIAG_DIR']) / 'output-probe.json').read_text(encoding='utf-8'))
-          streams = probe.get('streams', [])
-          video = next((stream for stream in streams if stream.get('codec_type') == 'video'), None)
-          audio = next((stream for stream in streams if stream.get('codec_type') == 'audio'), None)
-          if video is None:
-              raise SystemExit('Output validation failed: no video stream was found.')
-          if video.get('codec_name') != 'mpeg2video' or video.get('width') != 720 or video.get('height') != 576:
-              raise SystemExit('Output validation failed: expected 720x576 MPEG-2 video.')
-          if video.get('sample_aspect_ratio') != os.environ['EXPECTED_SAR']:
-              raise SystemExit(f'Output validation failed: expected SAR {os.environ["EXPECTED_SAR"]}, got {video.get("sample_aspect_ratio")}.')
-
-          frame_rate = video.get('avg_frame_rate') or video.get('r_frame_rate')
-          try:
-              parsed_rate = Fraction(frame_rate)
-          except (ValueError, ZeroDivisionError, TypeError):
-              raise SystemExit(f'Output validation failed: invalid frame rate {frame_rate!r}.')
-          if parsed_rate != Fraction(25, 1):
-              raise SystemExit(f'Output validation failed: expected 25 fps, got {frame_rate}.')
-
-          expected_dar = os.environ['ASPECT_RATIO'].replace(':', ':')
-          actual_dar = video.get('display_aspect_ratio')
-          if actual_dar != expected_dar:
-              raise SystemExit(f'Output validation failed: expected display aspect ratio {expected_dar}, got {actual_dar}.')
-
-          if audio:
-              if audio.get('codec_name') != 'mp2':
-                  raise SystemExit('Output validation failed: audio codec is not MP2.')
-              if audio.get('sample_rate') != '48000' or audio.get('channels') != 2:
-                  raise SystemExit('Output validation failed: expected 48 kHz stereo MP2 audio.')
-
-          fmt = probe.get('format', {})
-          if float(fmt.get('duration', 0) or 0) <= 0 or int(fmt.get('size', 0) or 0) <= 0:
-              raise SystemExit('Output validation failed: invalid output duration or size.')
-          print('ffprobe validation passed: PAL 720x576 MPEG-2, 25 fps, ' + expected_dar + ', ' + ('MP2 48 kHz stereo.' if audio else 'no source audio stream.'))
-          PY
-
-          # Decode the entire output, not merely its container header.
-          ffmpeg -hide_banner -v error -xerror \
-            -i "$OUT" -map 0:v:0 -map 0:a:0? -f null -
-
+        echo "output_path=$OUT" >> "$GITHUB_OUTPUT"
+    - name: Upload the Hivion MPG output
+      if: success()
+      uses: actions/upload-artifact@v7
+      with:
+        name: Hivion-9696X-MPG
+        path: |
+          ${{ github.workspace }}/.hivion-output/*.mpg
+          ${{ github.workspace }}/.hivion-output/conversion-report.txt
+        if-no-files-found: error
+        compression-level: '0'
+        retention-days: '7'
+    - name: Upload conversion diagnostics
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: Hivion-9696X-diagnostics
+        path: ${{ github.workspace }}/.hivion-diagnostics/
+        if-no-files-found: ignore
+        retention-days: '7'
+    - name: Remove temporary browser data, cookies and source media
+      if: always()
+      shell: bash
+      run: |-
+        set +e
+        rm -rf "$HOME/.config/google-chrome" \
+          "$RUNNER_TEMP/hivion-venv" \
+          "$RUNNER_TEMP/yt-dlp-cache" \
+          "$WORK_DIR"
+        rm -f "$RUNNER_TEMP/youtube-cookies.txt" \
+          "$RUNNER_TEMP/google-linux-signing-key.pub" \
+          "$RUNNER_TEMP/session-control.py" \
+          "$RUNNER_TEMP/session-control.log" \
+          "$RUNNER_TEMP/login-check.html" \
+          "$RUNNER_TEMP/chrome.log" \
+          "$RUNNER_TEMP/cloudflared.log" \
+          "$RUNNER_TEMP/xvfb.log" \
+          "$RUNNER_TEMP/openbox.log" \
+          "$RUNNER_TEMP/x11vnc.log" \
+          "$RUNNER_TEMP/websockify.log"
+        true
+    - name: Final status
+      if: always()
+      shell: bash
+      run: |-
+        if [[ "${{ job.status }}" == "success" ]]; then
           {
-            echo "Output: $OUT"
-            echo "Source display aspect ratio: $SOURCE_DAR"
-            echo "Output display aspect ratio: $ASPECT_RATIO"
-            echo "Active image area: ${SCALE_WIDTH}x${SCALE_HEIGHT} inside 720x576"
-            echo "Video: PAL MPEG-2, 720x576, 25 fps, yuv420p"
-            echo "Sample aspect ratio: $EXPECTED_SAR"
-            echo "Audio: MP2, 48 kHz, stereo (when source audio exists)"
-            echo "Container: MPEG Program Stream (VOB muxer; .mpg extension)"
-            echo "Full decode test: PASS"
-          } | tee "$OUTPUT_DIR/conversion-report.txt"
-
-          echo "output_path=$OUT" >> "$GITHUB_OUTPUT"
-
-      - name: Upload the Hivion MPG output
-        if: success()
-        uses: actions/upload-artifact@v7
-        with:
-          name: Hivion-9696X-MPG
-          path: |
-            ${{ github.workspace }}/.hivion-output/*.mpg
-            ${{ github.workspace }}/.hivion-output/conversion-report.txt
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
-
-      - name: Upload conversion diagnostics
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: Hivion-9696X-diagnostics
-          path: ${{ github.workspace }}/.hivion-diagnostics/
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - name: Remove decrypted cookies and temporary media
-        if: always()
-        shell: bash
-        run: |
-          set +e
-          rm -rf "$HOME/.config/google-chrome" \
-            "$RUNNER_TEMP/youtube-session-artifact" \
-            "$RUNNER_TEMP/hivion-venv" \
-            "$RUNNER_TEMP/yt-dlp-cache" \
-            "$WORK_DIR"
-          rm -f "$RUNNER_TEMP/youtube-cookies.txt"
-          true
+            echo "## Hivion 9696X conversion completed"
+            echo
+            echo "The browser sign-in, cookie extraction, YouTube download and MPG conversion ran in one job on one GitHub-hosted runner."
+            echo "Only the converted MPG and conversion report were uploaded as artifacts. The temporary browser profile and cookie jar were not uploaded."
+            echo
+            echo "Artifact: **Hivion-9696X-MPG** (retained for 7 days)."
+            echo "The output is PAL 720x576 MPEG-2 Program Stream at 25 fps, with the selected display aspect ratio."
+            echo
+            echo "Note: using one runner avoids transferring a YouTube session across runners, but YouTube may still challenge or reject GitHub-hosted data-center IP addresses."
+          } >> "$GITHUB_STEP_SUMMARY"
+        else
+          {
+            echo "## Hivion conversion did not complete"
+            echo
+            echo "Check the failed step and, when available, download **Hivion-9696X-diagnostics**. No browser session artifact was created."
+          } >> "$GITHUB_STEP_SUMMARY"
+        fi
