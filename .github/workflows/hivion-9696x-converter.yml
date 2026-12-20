@@ -62,443 +62,193 @@ jobs:
           ffmpeg -version | head -n 2
           ffprobe -version | head -n 1
 
-      - name: Download through public Piped and Invidious proxy APIs
+      - name: Set up Node.js for YouTube.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Download with YouTube.js InnerTube clients
         id: download
         shell: bash
         run: |
           set -Eeuo pipefail
 
-          cat > "$RUNNER_TEMP/hivion_downloader.py" <<'PY'
-          import json
-          import os
-          import re
-          import subprocess
-          from pathlib import Path
-          from urllib.error import HTTPError, URLError
-          from urllib.parse import parse_qs, urljoin, urlsplit
-          from urllib.request import Request, urlopen
-          
-          USER_AGENT = (
-              "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-          )
-          PIPED_LIST = (
-              "https://raw.githubusercontent.com/TeamPiped/documentation/main/"
-              "content/docs/public-instances/index.md"
-          )
-          INVIDIOUS_LIST = "https://raw.githubusercontent.com/iv-org/documentation/master/docs/instances.md"
-          PIPED_FALLBACKS = [
-              "https://pipedapi.kavin.rocks", "https://pipedapi.leptons.xyz",
-              "https://pipedapi.nosebs.ru", "https://pipedapi-libre.kavin.rocks",
-              "https://piped-api.privacy.com.de", "https://pipedapi.adminforge.de",
-              "https://api.piped.yt", "https://pipedapi.drgns.space",
-              "https://pipedapi.owo.si", "https://pipedapi.ducks.party",
-              "https://piped-api.codespace.cz", "https://pipedapi.reallyaweso.me",
-              "https://api.piped.private.coffee", "https://pipedapi.darkness.services",
-              "https://pipedapi.orangenet.cc",
-          ]
-          INVIDIOUS_FALLBACKS = [
-              "https://inv.nadeko.net", "https://invidious.nerdvpn.de",
-              "https://yt.chocolatemoo53.com", "https://invidious.tiekoetter.com",
-              "https://invidious.f5.si", "https://inv.zoomerville.com",
-          ]
-          MAX_JSON_BYTES = 12 * 1024 * 1024
-          MAX_STREAM_BYTES = 8 * 1024 * 1024 * 1024
-          
-          
-          def log(message):
-              print(message, flush=True)
-          
-          
-          def make_request(url, timeout=20, referer=None, accept="*/*"):
-              headers = {
-                  "User-Agent": USER_AGENT,
-                  "Accept": accept,
-                  "Accept-Language": "en-US,en;q=0.8",
-                  "Accept-Encoding": "identity",
+          node --version
+          npm --version
+          cd "$RUNNER_TEMP"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund --save-exact youtubei.js@18.3.0
+
+          cat > "$RUNNER_TEMP/hivion_downloader.mjs" <<'NODE'
+          import { Innertube } from 'youtubei.js';
+          import { createWriteStream, appendFileSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+          import { Readable } from 'node:stream';
+          import { pipeline } from 'node:stream/promises';
+          import { execFileSync } from 'node:child_process';
+          import path from 'node:path';
+
+          const log = (message) => console.log(`[youtube.js] ${message}`);
+          const videoUrl = process.env.VIDEO_URL || '';
+          const maxHeight = Number(process.env.MAX_HEIGHT || 1080);
+          const workDir = path.resolve(process.env.WORK_DIR || '.hivion-work');
+          const diagDir = path.resolve(process.env.DIAG_DIR || 'diagnostics');
+          mkdirSync(workDir, { recursive: true });
+          mkdirSync(diagDir, { recursive: true });
+
+          function extractVideoId(raw) {
+            let url;
+            try { url = new URL(raw); } catch { throw new Error('Invalid video URL'); }
+            const host = url.hostname.toLowerCase();
+            if (url.protocol !== 'https:' || !(host === 'youtu.be' || host === 'youtube.com' || host.endsWith('.youtube.com'))) {
+              throw new Error('Only standard HTTPS YouTube URLs are accepted');
+            }
+            let id = '';
+            if (host === 'youtu.be') id = url.pathname.split('/').filter(Boolean)[0] || '';
+            else if (url.pathname === '/watch') id = url.searchParams.get('v') || '';
+            else id = url.pathname.match(/^\/(?:shorts|embed|live|v)\/([A-Za-z0-9_-]{11})(?:\/|$)/)?.[1] || '';
+            if (!/^[A-Za-z0-9_-]{11}$/.test(id)) throw new Error('Could not extract an 11-character YouTube video ID');
+            return id;
+          }
+
+          async function writeWebStream(webStream, destination) {
+            if (!webStream || typeof webStream.getReader !== 'function') throw new Error('YouTube.js did not return a Web ReadableStream');
+            await pipeline(Readable.fromWeb(webStream), createWriteStream(destination));
+            const size = statSync(destination).size;
+            if (size < 1024) throw new Error(`Downloaded track is too small (${size} bytes)`);
+            return size;
+          }
+
+          function mimeBase(format) {
+            return String(format.mime_type || '').split(';', 1)[0].trim().toLowerCase();
+          }
+
+          function isDrm(format) {
+            return Boolean((format.drm_families && format.drm_families.length) || format.drm_track_type || format.fair_play_key_uri);
+          }
+
+          function inspectSource(file) {
+            const raw = execFileSync('ffprobe', [
+              '-v', 'error', '-show_entries', 'format=duration,size:stream=codec_type,codec_name,width,height',
+              '-of', 'json', file
+            ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 90000 });
+            const data = JSON.parse(raw);
+            const streams = data.streams || [];
+            const kinds = new Set(streams.map((item) => item.codec_type));
+            const duration = Number(data.format?.duration || 0);
+            const size = Number(data.format?.size || statSync(file).size);
+            if (!kinds.has('video') || !kinds.has('audio')) throw new Error('Downloaded source does not contain both video and audio');
+            if (!(duration > 0) || size < 1024) throw new Error('Downloaded source has invalid duration or size');
+            return { duration_seconds: duration, bytes: size, streams };
+          }
+
+          async function main() {
+            const videoId = extractVideoId(videoUrl);
+            if (![480, 720, 1080].includes(maxHeight)) throw new Error('MAX_HEIGHT must be 480, 720 or 1080');
+            const sourcePath = path.join(workDir, `${videoId}_source.mkv`);
+            const temporaryFiles = [
+              sourcePath,
+              path.join(workDir, `${videoId}_video_track.mp4`),
+              path.join(workDir, `${videoId}_video_track.webm`),
+              path.join(workDir, `${videoId}_audio_track.m4a`),
+              path.join(workDir, `${videoId}_audio_track.webm`),
+              path.join(workDir, `${videoId}_source.mp4`),
+              path.join(workDir, `${videoId}_source.webm`)
+            ];
+            for (const file of temporaryFiles) rmSync(file, { force: true });
+
+            log(`Video ID: ${videoId}; max resolution: ${maxHeight}p`);
+            const yt = await Innertube.create({ lang: 'en', location: 'US' });
+            const clients = ['TV_EMBEDDED', 'TV_SIMPLY', 'TV', 'WEB_EMBEDDED', 'YTMUSIC', 'ANDROID_VR', 'IOS', 'MWEB', 'WEB'];
+            const failures = [];
+
+            for (const client of clients) {
+              try {
+                log(`Trying InnerTube client ${client}`);
+                const info = await yt.getBasicInfo(videoId, { client });
+                const status = info.playability_status?.status;
+                if (status && status !== 'OK') {
+                  const reason = info.playability_status?.reason || status;
+                  throw new Error(`playability=${status}: ${String(reason).slice(0, 180)}`);
+                }
+
+                const streaming = info.streaming_data;
+                if (!streaming) throw new Error('No streaming_data in player response');
+                const all = [ ...(streaming.formats || []), ...(streaming.adaptive_formats || []) ];
+                const formats = [...new Map(all.filter((item) => item && Number(item.itag) > 0).map((item) => [item.itag, item])).values()];
+
+                const videoOnly = formats.filter((item) =>
+                  item.has_video && !item.has_audio && Number(item.height) > 0 && Number(item.height) <= maxHeight &&
+                  /^video\/(?:mp4|webm)$/.test(mimeBase(item)) && !isDrm(item)
+                ).sort((a, b) => Number(b.height) - Number(a.height) || Number(b.bitrate) - Number(a.bitrate));
+
+                const audioOnly = formats.filter((item) =>
+                  item.has_audio && !item.has_video && /^audio\/(?:mp4|webm)$/.test(mimeBase(item)) && !isDrm(item)
+                ).sort((a, b) => Number(Boolean(b.is_original)) - Number(Boolean(a.is_original)) || Number(b.bitrate) - Number(a.bitrate));
+
+                const muxed = formats.filter((item) =>
+                  item.has_video && item.has_audio && Number(item.height) > 0 && Number(item.height) <= maxHeight &&
+                  /^(?:video)\/(?:mp4|webm)$/.test(mimeBase(item)) && !isDrm(item)
+                ).sort((a, b) => Number(b.height) - Number(a.height) || Number(b.bitrate) - Number(a.bitrate));
+
+                if (videoOnly.length && audioOnly.length) {
+                  const video = videoOnly[0];
+                  const audio = audioOnly[0];
+                  const videoPath = path.join(workDir, `${videoId}_video_track.${mimeBase(video) === 'video/webm' ? 'webm' : 'mp4'}`);
+                  const audioPath = path.join(workDir, `${videoId}_audio_track.${mimeBase(audio) === 'audio/webm' ? 'webm' : 'm4a'}`);
+                  log(`${client}: selected separate tracks, ${video.height}p, itags ${video.itag}/${audio.itag}`);
+                  await writeWebStream(await info.download({ itag: video.itag, type: 'video' }), videoPath);
+                  await writeWebStream(await info.download({ itag: audio.itag, type: 'audio' }), audioPath);
+                  execFileSync('ffmpeg', [
+                    '-hide_banner', '-loglevel', 'error', '-y',
+                    '-i', videoPath, '-i', audioPath,
+                    '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy', '-shortest', sourcePath
+                  ], { stdio: ['ignore', 'pipe', 'pipe'], timeout: 240000 });
+                } else if (muxed.length) {
+                  const format = muxed[0];
+                  log(`${client}: selected muxed stream, ${format.height}p, itag ${format.itag}`);
+                  const muxedPath = path.join(workDir, `${videoId}_source.${mimeBase(format) === 'video/webm' ? 'webm' : 'mp4'}`);
+                  rmSync(muxedPath, { force: true });
+                  await writeWebStream(await info.download({ itag: format.itag, type: 'video+audio' }), muxedPath);
+                  const probe = inspectSource(muxedPath);
+                  appendFileSync(process.env.GITHUB_OUTPUT, `source_path=${muxedPath}\nvideo_id=${videoId}\n`);
+                  writeFileSync(path.join(diagDir, 'youtube-download-report.json'), JSON.stringify({
+                    video_id: videoId, title: info.basic_info?.title || '', client,
+                    mode: 'muxed', selected_height: format.height, itag: format.itag, ...probe
+                  }, null, 2));
+                  log(`SUCCESS: ${probe.bytes.toLocaleString()} bytes, ${probe.duration_seconds.toFixed(1)} seconds`);
+                  return;
+                } else {
+                  throw new Error(`No usable MP4/WebM formats <= ${maxHeight}p`);
+                }
+
+                const probe = inspectSource(sourcePath);
+                const title = String(info.basic_info?.title || '').slice(0, 300);
+                writeFileSync(path.join(diagDir, 'youtube-download-report.json'), JSON.stringify({
+                  video_id: videoId, title, client, mode: 'separate', selected_height: videoOnly[0].height,
+                  video_itag: videoOnly[0].itag, audio_itag: audioOnly[0].itag, ...probe
+                }, null, 2));
+                appendFileSync(process.env.GITHUB_OUTPUT, `source_path=${sourcePath}\nvideo_id=${videoId}\n`);
+                log(`SUCCESS: ${probe.bytes.toLocaleString()} bytes, ${probe.duration_seconds.toFixed(1)} seconds`);
+                return;
+              } catch (error) {
+                for (const file of temporaryFiles) rmSync(file, { force: true });
+                const message = String(error?.message || error).replace(/[\r\n]+/g, ' ').slice(0, 260);
+                failures.push({ client, error: message });
+                log(`${client} failed: ${message}`);
               }
-              if referer:
-                  headers["Referer"] = referer
-              return Request(url, headers=headers)
-          
-          
-          def fetch_text(url, limit=2 * 1024 * 1024):
-              try:
-                  with urlopen(make_request(url, timeout=15), timeout=15) as response:
-                      body = response.read(limit + 1)
-                  if len(body) > limit:
-                      return ""
-                  return body.decode("utf-8", errors="replace")
-              except Exception:
-                  return ""
-          
-          
-          def fetch_json(url, referer=None):
-              with urlopen(
-                  make_request(url, timeout=25, referer=referer, accept="application/json"),
-                  timeout=25,
-              ) as response:
-                  body = response.read(MAX_JSON_BYTES + 1)
-              if len(body) > MAX_JSON_BYTES:
-                  raise ValueError("API JSON response is too large")
-              data = json.loads(body.decode("utf-8"))
-              if not isinstance(data, dict):
-                  raise ValueError("API response was not a JSON object")
-              return data
-          
-          
-          def extract_video_id(value):
-              parsed = urlsplit(value.strip())
-              host = (parsed.hostname or "").lower().rstrip(".")
-              allowed = host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com")
-              if parsed.scheme != "https" or not allowed or parsed.username or parsed.password:
-                  raise ValueError("Enter a normal HTTPS YouTube video URL")
-              video_id = ""
-              if host == "youtu.be":
-                  video_id = parsed.path.strip("/").split("/", 1)[0]
-              elif parsed.path == "/watch":
-                  video_id = parse_qs(parsed.query).get("v", [""])[0]
-              else:
-                  match = re.match(r"^/(?:shorts|embed|live|v)/([A-Za-z0-9_-]{11})(?:/|$)", parsed.path)
-                  if match:
-                      video_id = match.group(1)
-              if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id or ""):
-                  raise ValueError("Could not extract an 11-character YouTube video ID")
-              return video_id
-          
-          
-          def clean_base(value):
-              if not isinstance(value, str):
-                  return None
-              value = value.strip().rstrip("/`]) ,")
-              try:
-                  parsed = urlsplit(value)
-              except Exception:
-                  return None
-              if (
-                  parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
-                  or parsed.query or parsed.fragment or parsed.path not in ("", "/")
-              ):
-                  return None
-              return f"https://{parsed.netloc}"
-          
-          
-          def unique_bases(candidates, limit):
-              result, seen = [], set()
-              for candidate in candidates:
-                  base = clean_base(candidate)
-                  if base and base not in seen:
-                      seen.add(base)
-                      result.append(base)
-                  if len(result) >= limit:
-                      break
-              return result
-          
-          
-          def piped_instances():
-              candidates = []
-              for line in fetch_text(PIPED_LIST).splitlines():
-                  if "|" not in line:
-                      continue
-                  for field in line.split("|"):
-                      match = re.search(r"https://[A-Za-z0-9.-]+", field)
-                      if match:
-                          host = (urlsplit(match.group(0)).hostname or "").lower()
-                          if "piped" in host:
-                              candidates.append(match.group(0))
-              candidates.extend(PIPED_FALLBACKS)
-              return unique_bases(candidates, 30)
-          
-          
-          def invidious_instances():
-              candidates = []
-              for line in fetch_text(INVIDIOUS_LIST).splitlines():
-                  if not line.lstrip().startswith(("* [", "- [")):
-                      continue
-                  match = re.search(r"\]\((https://[^)]+)\)", line)
-                  if match:
-                      candidates.append(match.group(1))
-              candidates.extend(INVIDIOUS_FALLBACKS)
-              return unique_bases(candidates, 12)
-          
-          
-          def as_int(value):
-              try:
-                  return int(value)
-              except (TypeError, ValueError):
-                  return 0
-          
-          
-          def height_of(item):
-              height = as_int(item.get("height"))
-              if height > 0:
-                  return height
-              label = str(item.get("quality") or item.get("qualityLabel") or "")
-              match = re.search(r"(\d{3,4})\s*p", label, re.IGNORECASE)
-              if match:
-                  return int(match.group(1))
-              resolution = str(item.get("resolution") or "")
-              match = re.search(r"\d{2,5}\s*[x×]\s*(\d{2,5})", resolution)
-              return int(match.group(1)) if match else 0
-          
-          
-          def checked_stream_url(raw_url, base):
-              if not isinstance(raw_url, str) or not raw_url:
-                  return None
-              url = urljoin(base.rstrip("/") + "/", raw_url)
-              parsed = urlsplit(url)
-              expected_host = (urlsplit(base).hostname or "").lower()
-              if parsed.scheme != "https" or (parsed.hostname or "").lower() != expected_host:
-                  return None
-              return url
-          
-          
-          def pick_piped(data, max_height):
-              proxy = clean_base(data.get("proxyUrl"))
-              if not proxy:
-                  raise ValueError("Piped did not return a valid proxyUrl")
-              video_items = []
-              for item in data.get("videoStreams", []):
-                  if not isinstance(item, dict):
-                      continue
-                  mime = str(item.get("mimeType") or "").lower()
-                  height = height_of(item)
-                  url = checked_stream_url(item.get("url"), proxy)
-                  if mime.startswith("video/mp4") and height and height <= max_height and url:
-                      video_items.append((height, as_int(item.get("bitrate")), item, url))
-              audio_items = []
-              for item in data.get("audioStreams", []):
-                  if not isinstance(item, dict):
-                      continue
-                  mime = str(item.get("mimeType") or "").lower()
-                  url = checked_stream_url(item.get("url"), proxy)
-                  if mime.startswith("audio/mp4") and url:
-                      audio_items.append((as_int(item.get("bitrate")), item, url))
-          
-              video_only = [x for x in video_items if x[2].get("videoOnly") is True]
-              if video_only and audio_items:
-                  video_only.sort(key=lambda x: (x[0], x[1]), reverse=True)
-                  audio_items.sort(key=lambda x: x[0], reverse=True)
-                  return {
-                      "mode": "separate",
-                      "video": video_only[0][3],
-                      "audio": audio_items[0][2],
-                      "height": video_only[0][0],
-                      "proxy_host": (urlsplit(proxy).hostname or "").lower(),
-                  }
-          
-              muxed = [x for x in video_items if x[2].get("videoOnly") is False]
-              if muxed:
-                  muxed.sort(key=lambda x: (x[0], x[1]), reverse=True)
-                  return {
-                      "mode": "single",
-                      "single": muxed[0][3],
-                      "height": muxed[0][0],
-                      "proxy_host": (urlsplit(proxy).hostname or "").lower(),
-                  }
-              raise ValueError("No proxied MP4 stream set within selected resolution")
-          
-          
-          def pick_invidious(data, base, max_height):
-              host = (urlsplit(base).hostname or "").lower()
-              adaptive = data.get("adaptiveFormats", [])
-              videos, audios = [], []
-              for item in adaptive:
-                  if not isinstance(item, dict):
-                      continue
-                  mime = str(item.get("type") or "").lower()
-                  url = checked_stream_url(item.get("url"), base)
-                  if not url:
-                      continue
-                  if mime.startswith("video/mp4"):
-                      height = height_of(item)
-                      if height and height <= max_height:
-                          videos.append((height, as_int(item.get("bitrate")), url))
-                  elif mime.startswith("audio/mp4"):
-                      audios.append((as_int(item.get("bitrate")), url))
-              if videos and audios:
-                  videos.sort(key=lambda x: (x[0], x[1]), reverse=True)
-                  audios.sort(key=lambda x: x[0], reverse=True)
-                  return {
-                      "mode": "separate", "video": videos[0][2], "audio": audios[0][1],
-                      "height": videos[0][0], "proxy_host": host,
-                  }
-          
-              muxed = []
-              for item in data.get("formatStreams", []):
-                  if not isinstance(item, dict):
-                      continue
-                  mime = str(item.get("type") or "").lower()
-                  height = height_of(item)
-                  url = checked_stream_url(item.get("url"), base)
-                  if mime.startswith("video/mp4") and height and height <= max_height and url:
-                      muxed.append((height, as_int(item.get("bitrate")), url))
-              if muxed:
-                  muxed.sort(key=lambda x: (x[0], x[1]), reverse=True)
-                  return {
-                      "mode": "single", "single": muxed[0][2],
-                      "height": muxed[0][0], "proxy_host": host,
-                  }
-              raise ValueError("No local/proxied MP4 stream set within selected resolution")
-          
-          
-          def download_stream(url, referer, expected_host, destination):
-              temp = destination.with_suffix(destination.suffix + ".part")
-              temp.unlink(missing_ok=True)
-              total = 0
-              try:
-                  with urlopen(make_request(url, timeout=60, referer=referer), timeout=60) as response:
-                      final_host = (urlsplit(response.geturl()).hostname or "").lower()
-                      if final_host != expected_host:
-                          raise ValueError("Proxy redirected outside its own host")
-                      content_type = str(response.headers.get("Content-Type") or "").lower()
-                      allowed = ("video/", "audio/", "application/octet-stream", "binary/octet-stream", "application/mp4")
-                      if content_type and not any(content_type.startswith(x) for x in allowed):
-                          raise ValueError("Proxy returned a non-media response")
-                      content_length = as_int(response.headers.get("Content-Length"))
-                      if content_length > MAX_STREAM_BYTES:
-                          raise ValueError("Stream exceeds the 8 GiB limit")
-                      with temp.open("wb") as output:
-                          while True:
-                              block = response.read(1024 * 1024)
-                              if not block:
-                                  break
-                              total += len(block)
-                              if total > MAX_STREAM_BYTES:
-                                  raise ValueError("Stream exceeded the 8 GiB limit")
-                              output.write(block)
-                  if total < 1024:
-                      raise ValueError("Proxy returned an empty or tiny stream")
-                  temp.replace(destination)
-              except Exception:
-                  temp.unlink(missing_ok=True)
-                  raise
-          
-          
-          def probe_source(path):
-              result = subprocess.run(
-                  ["ffprobe", "-v", "error", "-show_entries",
-                   "format=duration,size:stream=codec_type,codec_name,width,height",
-                   "-of", "json", str(path)],
-                  check=True, capture_output=True, text=True, timeout=90,
-              )
-              data = json.loads(result.stdout)
-              streams = data.get("streams", [])
-              kinds = {item.get("codec_type") for item in streams}
-              if not {"video", "audio"}.issubset(kinds):
-                  raise ValueError("Downloaded source does not contain both audio and video")
-              duration = float(data.get("format", {}).get("duration") or 0)
-              size = int(data.get("format", {}).get("size") or path.stat().st_size)
-              if duration <= 0 or size < 1024:
-                  raise ValueError("Source is empty or has invalid duration")
-              return {"duration_seconds": duration, "bytes": size, "streams": streams}
-          
-          
-          def prepare_source(plan, referer, destination, work_dir):
-              host = plan["proxy_host"]
-              if plan["mode"] == "single":
-                  download_stream(plan["single"], referer, host, destination)
-              else:
-                  video_file = work_dir / "video_track.mp4"
-                  audio_file = work_dir / "audio_track.m4a"
-                  merged_tmp = destination.with_suffix(".merged.mp4")
-                  for path in (video_file, audio_file, merged_tmp, destination):
-                      path.unlink(missing_ok=True)
-                  download_stream(plan["video"], referer, host, video_file)
-                  download_stream(plan["audio"], referer, host, audio_file)
-                  try:
-                      subprocess.run(
-                          ["ffmpeg", "-hide_banner", "-v", "error", "-y",
-                           "-i", str(video_file), "-i", str(audio_file),
-                           "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
-                           "-movflags", "+faststart", str(merged_tmp)],
-                          check=True, capture_output=True, text=True, timeout=180,
-                      )
-                      merged_tmp.replace(destination)
-                  finally:
-                      video_file.unlink(missing_ok=True)
-                      audio_file.unlink(missing_ok=True)
-                      merged_tmp.unlink(missing_ok=True)
-              return probe_source(destination)
-          
-          
-          def main():
-              video_id = extract_video_id(os.environ.get("VIDEO_URL", ""))
-              max_height = int(os.environ.get("MAX_HEIGHT", "1080"))
-              work_dir = Path(os.environ["WORK_DIR"])
-              diag_dir = Path(os.environ["DIAG_DIR"])
-              work_dir.mkdir(parents=True, exist_ok=True)
-              diag_dir.mkdir(parents=True, exist_ok=True)
-              if max_height not in (480, 720, 1080):
-                  raise ValueError("MAX_HEIGHT must be 480, 720 or 1080")
-          
-              destination = work_dir / f"{video_id}_source.mp4"
-              destination.unlink(missing_ok=True)
-              failures = []
-              providers = [("Piped", piped_instances()), ("Invidious", invidious_instances())]
-              log(f"Video ID: {video_id}; maximum source resolution: {max_height}p")
-          
-              for provider, instances in providers:
-                  log(f"Discovered {len(instances)} {provider} public API instances")
-                  for index, base in enumerate(instances, 1):
-                      host = urlsplit(base).hostname or base
-                      try:
-                          if provider == "Piped":
-                              referer = "https://piped.video/"
-                              data = fetch_json(f"{base}/streams/{video_id}", referer=referer)
-                              plan = pick_piped(data, max_height)
-                              title = str(data.get("title") or "")
-                          else:
-                              referer = base + "/"
-                              data = fetch_json(
-                                  f"{base}/api/v1/videos/{video_id}?local=true&region=US",
-                                  referer=referer,
-                              )
-                              plan = pick_invidious(data, base, max_height)
-                              title = str(data.get("title") or "")
-          
-                          log(f"[{provider} {index}/{len(instances)}] {host}: selected {plan['height']}p ({plan['mode']} stream)")
-                          probe = prepare_source(plan, referer, destination, work_dir)
-                          report = {
-                              "video_id": video_id, "title": title[:300],
-                              "provider": provider, "instance": host,
-                              "stream_mode": plan["mode"], "selected_height": plan["height"],
-                              **probe,
-                          }
-                          (diag_dir / "proxy-download-report.json").write_text(
-                              json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-                          )
-                          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-                              output.write(f"source_path={destination}\nvideo_id={video_id}\n")
-                          log(f"SUCCESS: source ready ({probe['bytes']:,} bytes; {probe['duration_seconds']:.1f} seconds)")
-                          return 0
-                      except Exception as error:
-                          destination.unlink(missing_ok=True)
-                          for stale in (work_dir / "video_track.mp4", work_dir / "audio_track.m4a", work_dir / "source.merged.mp4"):
-                              stale.unlink(missing_ok=True)
-                          code = getattr(error, "code", None)
-                          category = f"HTTP_{code}" if code else type(error).__name__
-                          failures.append(f"{provider} {host}: {category}")
-                          log(f"[{provider} {index}/{len(instances)}] {host}: failed ({category})")
-          
-              (diag_dir / "proxy-download-failures.txt").write_text("\n".join(failures) + "\n", encoding="utf-8")
-              log("ERROR: all listed proxy instances failed; see the diagnostics artifact")
-              return 1
-          
-          
-          if __name__ == "__main__":
-              try:
-                  raise SystemExit(main())
-              except KeyboardInterrupt:
-                  log("Interrupted")
-                  raise SystemExit(130)
-              except Exception as exc:
-                  log(f"FATAL: {type(exc).__name__}: {exc}")
-                  raise SystemExit(2)
+            }
 
-          PY
+            writeFileSync(path.join(diagDir, 'youtube-download-failures.json'), JSON.stringify({ video_id: videoId, failures }, null, 2));
+            throw new Error(`All ${clients.length} InnerTube clients failed; see diagnostics/youtube-download-failures.json`);
+          }
 
-          python3 "$RUNNER_TEMP/hivion_downloader.py"
+          main().catch((error) => {
+            log(`FATAL: ${error?.stack || error}`);
+            process.exitCode = 1;
+          });
+          NODE
+
+          node "$RUNNER_TEMP/hivion_downloader.mjs"
 
       - name: Convert to PAL MPEG-2 Program Stream for Hivion
         id: convert
